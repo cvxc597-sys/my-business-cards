@@ -3,6 +3,7 @@ import re
 import io
 import json
 import time
+import base64
 from datetime import datetime
 import streamlit as st
 from google import genai
@@ -22,7 +23,7 @@ if os.path.exists("icon.png"):
 
 st.set_page_config(page_title="스마트 현장 명함집", page_icon=APP_ICON, layout="centered")
 
-EXPECTED_COLS = ["등록일", "이름", "직책", "회사명", "휴대폰", "회사전화", "이메일", "공종태그", "메모"]
+EXPECTED_COLS = ["등록일", "이름", "직책", "회사명", "휴대폰", "회사전화", "이메일", "공종태그", "메모", "사진데이터"]
 DEFAULT_TAGS = [
     "전기자재", "감리단", "발주처", "설비", "소방",
     "토목", "건축", "통신", "스노우멜팅", "협력업체"
@@ -92,6 +93,31 @@ def generate_fast(contents, is_json=False):
                 errors.append(f"[{model_name}] {err_msg[:120]}")
 
     raise RuntimeError("사용 가능한 모든 모델의 한도가 소진되었거나 실패했습니다:\n" + "\n".join(errors))
+
+def encode_card_thumbnail(image: Image.Image) -> str:
+    """명함 이미지를 400px JPEG로 가볍게 압축해 구글 시트 J열 저장용 Base64 문자열로 변환"""
+    if image.mode != "RGB":
+        image = image.convert("RGB")
+    thumb = image.copy()
+    thumb.thumbnail((400, 400))
+
+    for q in (75, 60, 45):
+        buf = io.BytesIO()
+        thumb.save(buf, format="JPEG", quality=q, optimize=True)
+        b64_str = base64.b64encode(buf.getvalue()).decode("ascii")
+        # 구글 시트 단일 셀 50,000자 제한 이내로 안전하게 유지
+        if len(b64_str) <= 45000:
+            return b64_str
+    return ""
+
+def decode_card_thumbnail(b64_str: str):
+    if not b64_str or not str(b64_str).strip():
+        return None
+    try:
+        img_bytes = base64.b64decode(str(b64_str).strip())
+        return Image.open(io.BytesIO(img_bytes))
+    except Exception:
+        return None
 
 def parse_business_card(image: Image.Image):
     if image.mode != "RGB":
@@ -206,6 +232,7 @@ with tab1:
                     parsed, used_model = parse_business_card(img)
                     elapsed = time.time() - t0
                     st.session_state["parsed_card"] = parsed
+                    st.session_state["card_thumb_b64"] = encode_card_thumbnail(img)
                     st.success(f"인식 완료! ({elapsed:.1f}초 소요 / {used_model})")
                 except Exception as e:
                     st.error(str(e))
@@ -223,7 +250,6 @@ with tab1:
             ]
             st.warning("⚠️ 이미 명함집에 유사한 연락처 또는 이름이 등록되어 있습니다:\n" + "\n".join(dup_lines))
 
-        # 공종태그 선택 옵션 준비 (기존 등록 태그 + 기본 현장 태그)
         available_tags = get_all_tags(existing_df, include_defaults=True)
         ai_tags_raw = [t.strip() for t in str(data.get("tag", "")).split(",") if t.strip()]
         preselected_tags = [t for t in ai_tags_raw if t in available_tags]
@@ -241,7 +267,6 @@ with tab1:
             
             email = st.text_input("이메일", value=data.get("email", ""))
 
-            # 공종태그 간편 선택 + 직접 추가 입력
             t_col1, t_col2 = st.columns([3, 2])
             selected_tags = t_col1.multiselect(
                 "🏷️ 공종/분류 태그 선택 (복수 선택 가능)",
@@ -258,7 +283,7 @@ with tab1:
             memo = st.text_area("현장 미팅 메모 / 취급 품목", placeholder="예: 26년 11월 현장 미팅, 난연전선 및 ELP관 단가 문의")
             allow_duplicate = st.checkbox("중복 확인 완료 (동명이인이거나 새로 추가 저장 허용)")
             
-            submitted = st.form_submit_button("💾 구글 시트에 영구 저장", type="primary", use_container_width=True)
+            submitted = st.form_submit_button("💾 구글 시트에 영구 저장 (사진 포함)", type="primary", use_container_width=True)
             if submitted:
                 if not name.strip():
                     st.warning("이름은 필수 입력 항목입니다.")
@@ -276,7 +301,6 @@ with tab1:
                             "새로 추가해야 한다면 위 **'중복 확인 완료'** 체크박스를 선택한 뒤 다시 저장해 주세요."
                         )
                     else:
-                        # 선택된 태그와 직접 입력한 새 태그를 중복 없이 합침
                         merged_tags = list(selected_tags)
                         for ct in custom_tag_input.split(","):
                             ct_clean = ct.strip()
@@ -284,16 +308,32 @@ with tab1:
                                 merged_tags.append(ct_clean)
                         final_tag_str = ", ".join(merged_tags)
 
+                        thumb_b64 = st.session_state.get("card_thumb_b64", "")
+                        if not thumb_b64 and uploaded_file is not None:
+                            thumb_b64 = encode_card_thumbnail(Image.open(uploaded_file))
+
                         sheet = init_gsheet()
                         today = datetime.now().strftime("%Y-%m-%d")
-                        row = [today, name.strip(), title.strip(), company.strip(), mobile.strip(), tel.strip(), email.strip(), final_tag_str, memo.strip()]
+                        row = [
+                            today,
+                            name.strip(),
+                            title.strip(),
+                            company.strip(),
+                            mobile.strip(),
+                            tel.strip(),
+                            email.strip(),
+                            final_tag_str,
+                            memo.strip(),
+                            thumb_b64
+                        ]
                         sheet.append_row(row)
                         st.cache_data.clear()
                         del st.session_state["parsed_card"]
-                        st.success(f"**{name}**님의 명함이 저장되었습니다!")
+                        st.session_state.pop("card_thumb_b64", None)
+                        st.success(f"**{name}**님의 명함과 사진이 저장되었습니다!")
                         st.rerun()
 
-# --- 탭 2: 명함 검색 & 조회 (공종태그 필터 + 전화/문자 + 수정/삭제) ---
+# --- 탭 2: 명함 검색 & 조회 (공종태그 필터 + 전화/문자 + 원본 사진 보기 + 수정/삭제) ---
 with tab2:
     df = load_cards()
     if df.empty:
@@ -315,7 +355,7 @@ with tab2:
             ]
 
         if search_q:
-            search_cols = [c for c in filtered_df.columns if c != "_sheet_row"]
+            search_cols = [c for c in filtered_df.columns if c not in ("_sheet_row", "사진데이터")]
             mask = filtered_df[search_cols].astype(str).apply(
                 lambda x: x.str.contains(search_q, case=False, na=False)
             ).any(axis=1)
@@ -340,6 +380,12 @@ with tab2:
                     c2.link_button("💬 문자", f"sms:{phone_clean}", use_container_width=True)
                 if row.get("이메일"):
                     c2.caption(f"✉️ {row.get('이메일')}")
+
+                # J열에 저장된 명함 원본 사진 보기
+                card_img = decode_card_thumbnail(row.get("사진데이터", ""))
+                if card_img is not None:
+                    with st.expander("🖼️ 명함 원본 보기"):
+                        st.image(card_img, use_container_width=True)
 
                 with st.expander("✏️ 수정 / 🗑️ 삭제"):
                     with st.form(key=f"edit_form_{sheet_row}"):
@@ -377,7 +423,7 @@ with tab2:
                         st.success("명함이 삭제되었습니다.")
                         st.rerun()
 
-        export_df = filtered_df.drop(columns=["_sheet_row"])
+        export_df = filtered_df.drop(columns=["_sheet_row", "사진데이터"], errors="ignore")
         csv = export_df.to_csv(index=False).encode("utf-8-sig")
         st.download_button("📥 현재 목록 엑셀(CSV) 다운로드", data=csv, file_name="내_명함집_백업.csv", mime="text/csv")
 
@@ -393,7 +439,7 @@ with tab3:
             st.warning("저장된 명함 데이터가 없습니다.")
         else:
             with st.spinner("명함첩을 뒤져보는 중..."):
-                clean_df = df.drop(columns=["_sheet_row"])
+                clean_df = df.drop(columns=["_sheet_row", "사진데이터"], errors="ignore")
                 cards_json = clean_df.to_json(orient="records", force_ascii=False)
                 prompt = f"""
                 아래는 사용자의 명함 데이터베이스(JSON)입니다.
