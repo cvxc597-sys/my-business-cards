@@ -23,7 +23,11 @@ if os.path.exists("icon.png"):
 
 st.set_page_config(page_title="스마트 현장 명함집", page_icon=APP_ICON, layout="centered")
 
-EXPECTED_COLS = ["등록일", "이름", "직책", "회사명", "휴대폰", "회사전화", "이메일", "공종태그", "메모", "사진데이터"]
+# 기존 A~J열 순서를 유지하고 K열에 현장명 추가 (기존 데이터 100% 호환)
+EXPECTED_COLS = [
+    "등록일", "이름", "직책", "회사명", "휴대폰",
+    "회사전화", "이메일", "공종태그", "메모", "사진데이터", "현장명"
+]
 DEFAULT_TAGS = [
     "전기자재", "감리단", "발주처", "설비", "소방",
     "토목", "건축", "통신", "스노우멜팅", "협력업체"
@@ -155,8 +159,9 @@ def parse_contact_text(raw_text: str):
         "mobile": "휴대폰 번호 (010-XXXX-XXXX 형식)",
         "tel": "유선전화/팩스 번호",
         "email": "이메일 주소",
+        "site": "언급된 공사 현장명 또는 프로젝트명 (없으면 빈 문자열)",
         "tag": "업종이나 취급 품목 추정 (예: 전기자재, 발주처, 감리단, 설비, 토목, 소방, 스노우멜팅 등)",
-        "memo": "연락처 외에 텍스트에 포함된 용건, 취급 품목, 현장명 등 참고 메모"
+        "memo": "연락처 외에 텍스트에 포함된 용건, 취급 품목 등 참고 메모"
     }}
 
     [전달받은 텍스트]
@@ -191,6 +196,15 @@ def get_all_tags(df: pd.DataFrame, include_defaults: bool = True) -> list:
                     tag_set.add(t_clean)
     return sorted(tag_set)
 
+def get_all_sites(df: pd.DataFrame) -> list:
+    site_set = set()
+    if not df.empty and "현장명" in df.columns:
+        for s in df["현장명"].dropna().astype(str):
+            s_clean = s.strip()
+            if s_clean:
+                site_set.add(s_clean)
+    return sorted(site_set)
+
 def normalize_phone(phone_str: str) -> str:
     return re.sub(r"\D", "", str(phone_str or ""))
 
@@ -217,6 +231,7 @@ def find_duplicates(df: pd.DataFrame, name: str, mobile: str):
                 "company": str(r.get("회사명", "")).strip(),
                 "mobile": str(r.get("휴대폰", "")).strip(),
                 "tag": str(r.get("공종태그", "")).strip(),
+                "site": str(r.get("현장명", "")).strip(),
             })
     return matches
 
@@ -246,7 +261,7 @@ with tab1:
         with st.container(border=True):
             raw_contact_text = st.text_area(
                 "📋 카톡·문자 연락처 붙여넣기 (선택사항)",
-                placeholder="예: 홍길동 과장 / (주)한국전기 / 010-1234-5678 / F-CV 케이블 및 ELP관 견적 담당",
+                placeholder="예: 홍길동 과장 / (주)한국전기 / 010-1234-5678 / OO지구 도로열선 현장 F-CV 케이블 견적",
                 height=95
             )
             if st.button("✨ 텍스트에서 정보 자동 추출하기", use_container_width=True):
@@ -300,7 +315,8 @@ with tab1:
             pre_dups = find_duplicates(existing_df, data.get("name", ""), data.get("mobile", ""))
             if pre_dups:
                 dup_lines = [
-                    f"- **[{d['reason']}]** {d['name']} {d['title']} ({d['company']} / {d['mobile']})"
+                    f"- **[{d['reason']}]** {d['name']} {d['title']} ({d['company']} / {d['mobile']}"
+                    + (f" / {d['site']}" if d["site"] else "") + ")"
                     for d in pre_dups
                 ]
                 st.warning("⚠️ 이미 명함집에 유사한 연락처 또는 이름이 등록되어 있습니다:\n" + "\n".join(dup_lines))
@@ -310,6 +326,9 @@ with tab1:
         preselected_tags = [t for t in ai_tags_raw if t in available_tags]
         extra_ai_tags = ", ".join([t for t in ai_tags_raw if t not in available_tags])
 
+        existing_sites = get_all_sites(existing_df)
+        ai_site = str(data.get("site", "")).strip()
+
         parse_cnt = st.session_state.get("manual_parse_cnt", 0)
         form_key = f"save_manual_card_form_{parse_cnt}" if is_manual_mode else "save_card_form"
 
@@ -317,7 +336,22 @@ with tab1:
             col1, col2 = st.columns(2)
             name = col1.text_input("이름 *", value=data.get("name", ""), placeholder="예: 홍길동")
             title = col2.text_input("직책/부서", value=data.get("title", ""), placeholder="예: 공무과장 / 현장소장")
-            company = st.text_input("회사명", value=data.get("company", ""), placeholder="예: (주)한국전기")
+            
+            c_col1, c_col2 = st.columns(2)
+            company = c_col1.text_input("회사명", value=data.get("company", ""), placeholder="예: (주)한국전기")
+            site_name = c_col2.text_input(
+                "🏗️ 현장명 (신규 입력)",
+                value=ai_site,
+                placeholder="예: OO지구 전기공사"
+            )
+
+            # 기존에 등록된 현장명이 있으면 빠른 선택 제공
+            selected_existing_site = "(직접 입력한 현장명 사용)"
+            if existing_sites:
+                selected_existing_site = st.selectbox(
+                    "🏗️ 기존 등록 현장명에서 빠른 선택 (선택 시 위 입력칸 대신 적용)",
+                    options=["(직접 입력한 현장명 사용)"] + existing_sites
+                )
             
             col3, col4 = st.columns(2)
             mobile = col3.text_input("휴대폰", value=data.get("mobile", ""), placeholder="010-0000-0000")
@@ -341,7 +375,7 @@ with tab1:
             memo = st.text_area(
                 "현장 미팅 메모 / 취급 품목",
                 value=data.get("memo", ""),
-                placeholder="예: 카톡으로 전달받은 담당자 연락처, F-CV 케이블 단가 문의"
+                placeholder="예: F-CV 케이블 및 ELP관 단가 문의"
             )
             allow_duplicate = st.checkbox("중복 확인 완료 (동명이인이거나 새로 추가 저장 허용)")
             
@@ -371,6 +405,12 @@ with tab1:
                                 merged_tags.append(ct_clean)
                         final_tag_str = ", ".join(merged_tags)
 
+                        final_site = (
+                            selected_existing_site
+                            if selected_existing_site != "(직접 입력한 현장명 사용)"
+                            else site_name.strip()
+                        )
+
                         if is_manual_mode:
                             thumb_b64 = ""
                         else:
@@ -390,7 +430,8 @@ with tab1:
                             email.strip(),
                             final_tag_str,
                             memo.strip(),
-                            thumb_b64
+                            thumb_b64,
+                            final_site
                         ]
                         sheet.append_row(row)
                         st.cache_data.clear()
@@ -400,7 +441,7 @@ with tab1:
                         st.success(f"**{name}**님의 연락처가 저장되었습니다!")
                         st.rerun()
 
-# --- 탭 2: 명함 검색 & 조회 (공종태그 필터 + 전화/문자 + 원본 사진 보기 + 수정/삭제) ---
+# --- 탭 2: 명함 검색 & 조회 (공종/현장 필터 + 전화/문자 + 원본 사진 보기 + 수정/삭제) ---
 with tab2:
     df = load_cards()
     if df.empty:
@@ -409,11 +450,20 @@ with tab2:
         registered_tags = get_all_tags(df, include_defaults=False)
         tag_options = ["전체 공종"] + registered_tags
 
-        f_col1, f_col2 = st.columns([2, 1])
-        search_q = f_col1.text_input("빠른 키워드 검색", placeholder="이름, 회사, 메모 등...")
+        registered_sites = get_all_sites(df)
+        site_options = ["전체 현장"] + registered_sites
+
+        search_q = st.text_input("빠른 키워드 검색", placeholder="이름, 회사, 현장명, 메모 등...")
+        f_col1, f_col2 = st.columns(2)
+        selected_site = f_col1.selectbox("🏗️ 현장별 필터", site_options)
         selected_tag = f_col2.selectbox("🏷️ 공종별 필터", tag_options)
 
         filtered_df = df.copy()
+        if selected_site != "전체 현장":
+            filtered_df = filtered_df[
+                filtered_df["현장명"].astype(str).str.strip() == selected_site
+            ]
+
         if selected_tag != "전체 공종":
             filtered_df = filtered_df[
                 filtered_df["공종태그"].astype(str).apply(
@@ -428,14 +478,27 @@ with tab2:
             ).any(axis=1)
             filtered_df = filtered_df[mask]
 
-        st.caption(f"총 {len(filtered_df)}명의 명함" + (f" (필터: {selected_tag})" if selected_tag != "전체 공종" else ""))
+        active_filters = []
+        if selected_site != "전체 현장":
+            active_filters.append(f"현장: {selected_site}")
+        if selected_tag != "전체 공종":
+            active_filters.append(f"공종: {selected_tag}")
+        filter_suffix = f" ({', '.join(active_filters)})" if active_filters else ""
+        st.caption(f"총 {len(filtered_df)}명의 명함{filter_suffix}")
         
         for _, row in filtered_df.iloc[::-1].iterrows():
             sheet_row = int(row["_sheet_row"])
             with st.container(border=True):
                 c1, c2 = st.columns([3, 1])
                 c1.markdown(f"### {row.get('이름', '')} `{row.get('직책', '')}`")
-                c1.markdown(f"**{row.get('회사명', '')}** | 🏷️ `{row.get('공종태그', '')}`")
+                
+                meta_parts = [f"**{row.get('회사명', '')}**"]
+                if str(row.get("현장명", "")).strip():
+                    meta_parts.append(f"🏗️ `{row.get('현장명', '').strip()}`")
+                if str(row.get("공종태그", "")).strip():
+                    meta_parts.append(f"🏷️ `{row.get('공종태그', '').strip()}`")
+                c1.markdown(" | ".join(meta_parts))
+
                 if row.get("메모"):
                     c1.caption(f"📝 {row.get('메모')}")
                 if row.get("회사전화"):
@@ -459,7 +522,10 @@ with tab2:
                         ec1, ec2 = st.columns(2)
                         e_name = ec1.text_input("이름 *", value=str(row.get("이름", "")))
                         e_title = ec2.text_input("직책/부서", value=str(row.get("직책", "")))
-                        e_company = st.text_input("회사명", value=str(row.get("회사명", "")))
+                        
+                        ec_comp, ec_site = st.columns(2)
+                        e_company = ec_comp.text_input("회사명", value=str(row.get("회사명", "")))
+                        e_site = ec_site.text_input("🏗️ 현장명", value=str(row.get("현장명", "")))
                         
                         ec3, ec4 = st.columns(2)
                         e_mobile = ec3.text_input("휴대폰", value=str(row.get("휴대폰", "")))
@@ -475,8 +541,9 @@ with tab2:
                                 st.warning("이름은 비워둘 수 없습니다.")
                             else:
                                 sheet = init_gsheet()
-                                updated_values = [[e_name, e_title, e_company, e_mobile, e_tel, e_email, e_tag, e_memo]]
-                                sheet.update(range_name=f"B{sheet_row}:I{sheet_row}", values=updated_values)
+                                updated_bi = [[e_name, e_title, e_company, e_mobile, e_tel, e_email, e_tag, e_memo]]
+                                sheet.update(range_name=f"B{sheet_row}:I{sheet_row}", values=updated_bi)
+                                sheet.update(range_name=f"K{sheet_row}", values=[[e_site.strip()]])
                                 st.cache_data.clear()
                                 st.success(f"**{e_name}**님의 정보가 수정되었습니다.")
                                 st.rerun()
@@ -497,7 +564,7 @@ with tab2:
 # --- 탭 3: AI 자연어 비서 ---
 with tab3:
     st.subheader("자연어로 명함 찾기")
-    st.caption("예: '스노우멜팅 히팅케이블 견적 받았던 곳 연락처 알려줘', '감리단 소속 사람들 쭉 뽑아줘'")
+    st.caption("예: 'OO현장 감리단 연락처 알려줘', '스노우멜팅 히팅케이블 견적 받았던 곳 쭉 뽑아줘'")
     ai_query = st.text_input("무엇을 찾아드릴까요?")
     
     if st.button("🔎 AI에게 물어보기", type="primary") and ai_query:
@@ -510,7 +577,7 @@ with tab3:
                 cards_json = clean_df.to_json(orient="records", force_ascii=False)
                 prompt = f"""
                 아래는 사용자의 명함 데이터베이스(JSON)입니다.
-                사용자의 질문에 가장 적합한 명함을 찾아 이름, 직책, 회사, 연락처, 관련 메모를 깔끔하게 정리해서 답변해줘.
+                사용자의 질문에 가장 적합한 명함을 찾아 이름, 직책, 회사, 현장명, 연락처, 관련 메모를 깔끔하게 정리해서 답변해줘.
                 
                 [명함 데이터]
                 {cards_json}
