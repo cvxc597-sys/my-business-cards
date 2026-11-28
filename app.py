@@ -22,9 +22,15 @@ def init_gsheet():
     sheet = client.open("내_명함집_DB").sheet1
     return sheet
 
-client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+# API 키 앞뒤 공백 자동 제거
+api_key = st.secrets["GEMINI_API_KEY"].strip()
+client = genai.Client(api_key=api_key)
 
 def parse_business_card(image: Image.Image):
+    # PNG 투명 배경(RGBA) 등 호환성 오류 방지를 위해 RGB로 변환
+    if image.mode != "RGB":
+        image = image.convert("RGB")
+        
     prompt = """
     이 명함 이미지에서 정보를 추출해 반드시 아래 JSON 형식으로만 응답해. 마크다운 코드블록(```json) 없이 순수 JSON 텍스트만 출력해.
     정보가 없는 항목은 빈 문자열("")로 둬.
@@ -38,7 +44,8 @@ def parse_business_card(image: Image.Image):
         "tag": "업종이나 취급 품목 추정 (예: 전기자재, 발주처, 감리단, 설비, 토목 등)"
     }
     """
-    models = ["gemini-2.5-flash", "gemini-2.5-pro"]
+    models = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]
+    last_error = ""
     for model_name in models:
         try:
             response = client.models.generate_content(
@@ -50,9 +57,10 @@ def parse_business_card(image: Image.Image):
                 )
             )
             return json.loads(response.text)
-        except Exception:
+        except Exception as e:
+            last_error = f"[{model_name}] {str(e)}"
             continue
-    raise RuntimeError("명함 분석에 실패했습니다. 잠시 후 다시 시도해주세요.")
+    raise RuntimeError(f"명함 분석 실패 상세 원인: {last_error}")
 
 @st.cache_data(ttl=60)
 def load_cards():
@@ -85,7 +93,7 @@ with tab1:
                     st.session_state["parsed_card"] = parsed
                     st.success("인식 완료! 아래 내용을 확인하고 저장하세요.")
                 except Exception as e:
-                    st.error(f"오류 발생: {e}")
+                    st.error(str(e))
 
     if "parsed_card" in st.session_state:
         data = st.session_state["parsed_card"]
