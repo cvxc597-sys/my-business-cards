@@ -25,50 +25,42 @@ def init_gsheet():
 api_key = st.secrets["GEMINI_API_KEY"].strip()
 client = genai.Client(api_key=api_key)
 
-# 멀티 폴백 + 사용 가능 모델 자동 탐색 생성 함수 (lite 모델 제외)
-def generate_safe(contents, config=None):
+# 빠른 응답을 위한 멀티 폴백 함수 (lite 제외, 불필요한 전체 탐색 제거)
+def generate_fast(contents, is_json=False):
     preferred_models = [
-        "gemini-3.8-flash",
-        "gemini-3-flash-preview",
         "gemini-2.5-flash",
+        "gemini-3-flash-preview",
         "gemini-2.5-pro"
     ]
     errors = []
 
     for model_name in preferred_models:
         try:
+            cfg = types.GenerateContentConfig(
+                temperature=0.1,
+                response_mime_type="application/json" if is_json else None,
+                thinking_config=types.ThinkingConfig(thinking_budget=0) if "2.5" in model_name else None
+            )
             return client.models.generate_content(
                 model=model_name,
                 contents=contents,
-                config=config
+                config=cfg
             )
         except Exception as e:
             errors.append(f"[{model_name}] {str(e)}")
 
-    # 기본 목록이 모두 실패할 경우 현재 API 키에서 사용 가능한 비-lite 모델 자동 탐색
-    try:
-        for m in client.models.list():
-            name = m.name.replace("models/", "")
-            if "gemini" in name and "lite" not in name and name not in preferred_models:
-                try:
-                    return client.models.generate_content(
-                        model=name,
-                        contents=contents,
-                        config=config
-                    )
-                except Exception as e:
-                    errors.append(f"[{name}] {str(e)}")
-    except Exception as e:
-        errors.append(f"[모델목록조회실패] {str(e)}")
-
-    raise RuntimeError("모든 모델 호출 실패:\n" + "\n".join(errors))
+    raise RuntimeError("명함 분석 실패:\n" + "\n".join(errors))
 
 def parse_business_card(image: Image.Image):
     if image.mode != "RGB":
         image = image.convert("RGB")
+    
+    # 속도 최적화를 위해 이미지 최대 크기를 1280px로 리사이징 (OCR 정확도 유지)
+    img_resized = image.copy()
+    img_resized.thumbnail((1280, 1280))
         
     prompt = """
-    이 명함 이미지에서 정보를 추출해 반드시 아래 JSON 형식으로만 응답해. 마크다운 코드블록(```json) 없이 순수 JSON 텍스트만 출력해.
+    이 명함 이미지에서 정보를 추출해 반드시 아래 JSON 형식으로만 응답해.
     정보가 없는 항목은 빈 문자열("")로 둬.
     {
         "name": "이름",
@@ -80,13 +72,7 @@ def parse_business_card(image: Image.Image):
         "tag": "업종이나 취급 품목 추정 (예: 전기자재, 발주처, 감리단, 설비, 토목 등)"
     }
     """
-    response = generate_safe(
-        contents=[image, prompt],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.1
-        )
-    )
+    response = generate_fast(contents=[img_resized, prompt], is_json=True)
     return json.loads(response.text)
 
 @st.cache_data(ttl=60)
@@ -205,5 +191,5 @@ with tab3:
                 [사용자 질문]
                 {ai_query}
                 """
-                res = generate_safe(contents=prompt)
+                res = generate_fast(contents=prompt, is_json=False)
                 st.markdown(res.text)
