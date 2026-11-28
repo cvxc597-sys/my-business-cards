@@ -22,12 +22,48 @@ def init_gsheet():
     sheet = client.open("내_명함집_DB").sheet1
     return sheet
 
-# API 키 앞뒤 공백 자동 제거
 api_key = st.secrets["GEMINI_API_KEY"].strip()
 client = genai.Client(api_key=api_key)
 
+# 멀티 폴백 + 사용 가능 모델 자동 탐색 생성 함수 (lite 모델 제외)
+def generate_safe(contents, config=None):
+    preferred_models = [
+        "gemini-3.8-flash",
+        "gemini-3-flash-preview",
+        "gemini-2.5-flash",
+        "gemini-2.5-pro"
+    ]
+    errors = []
+
+    for model_name in preferred_models:
+        try:
+            return client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=config
+            )
+        except Exception as e:
+            errors.append(f"[{model_name}] {str(e)}")
+
+    # 기본 목록이 모두 실패할 경우 현재 API 키에서 사용 가능한 비-lite 모델 자동 탐색
+    try:
+        for m in client.models.list():
+            name = m.name.replace("models/", "")
+            if "gemini" in name and "lite" not in name and name not in preferred_models:
+                try:
+                    return client.models.generate_content(
+                        model=name,
+                        contents=contents,
+                        config=config
+                    )
+                except Exception as e:
+                    errors.append(f"[{name}] {str(e)}")
+    except Exception as e:
+        errors.append(f"[모델목록조회실패] {str(e)}")
+
+    raise RuntimeError("모든 모델 호출 실패:\n" + "\n".join(errors))
+
 def parse_business_card(image: Image.Image):
-    # PNG 투명 배경(RGBA) 등 호환성 오류 방지를 위해 RGB로 변환
     if image.mode != "RGB":
         image = image.convert("RGB")
         
@@ -44,23 +80,14 @@ def parse_business_card(image: Image.Image):
         "tag": "업종이나 취급 품목 추정 (예: 전기자재, 발주처, 감리단, 설비, 토목 등)"
     }
     """
-    models = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]
-    last_error = ""
-    for model_name in models:
-        try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=[image, prompt],
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.1
-                )
-            )
-            return json.loads(response.text)
-        except Exception as e:
-            last_error = f"[{model_name}] {str(e)}"
-            continue
-    raise RuntimeError(f"명함 분석 실패 상세 원인: {last_error}")
+    response = generate_safe(
+        contents=[image, prompt],
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.1
+        )
+    )
+    return json.loads(response.text)
 
 @st.cache_data(ttl=60)
 def load_cards():
@@ -178,8 +205,5 @@ with tab3:
                 [사용자 질문]
                 {ai_query}
                 """
-                res = client.models.generate_content(
-                    model="gemini-2.5-flash",
-                    contents=prompt
-                )
+                res = generate_safe(contents=prompt)
                 st.markdown(res.text)
