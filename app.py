@@ -29,41 +29,63 @@ def init_gsheet():
 api_key = st.secrets["GEMINI_API_KEY"].strip()
 client = genai.Client(api_key=api_key)
 
-# 초고속 응답 함수 (Flash 모델 최우선 + Thinking 최소화)
+# 현재 API 키에서 실제 호출 가능한 비-lite 모델 목록 자동 조회 (1시간 캐싱)
+@st.cache_data(ttl=3600)
+def get_usable_models():
+    usable = []
+    try:
+        for m in client.models.list():
+            name = m.name.replace("models/", "")
+            methods = getattr(m, "supported_generation_methods", []) or []
+            if (
+                "gemini" in name
+                and "lite" not in name
+                and "embedding" not in name
+                and "imagen" not in name
+                and "veo" not in name
+                and "audio" not in name
+                and "tts" not in name
+            ):
+                if not methods or "generateContent" in methods:
+                    usable.append(name)
+    except Exception:
+        pass
+    # flash 모델을 앞쪽으로 정렬해 속도 우선 확보
+    usable.sort(key=lambda x: (0 if "flash" in x else 1, x))
+    return usable
+
 def generate_fast(contents, is_json=False):
-    preferred_models = [
-        "gemini-3.8-flash",
-        "gemini-3.1-flash",
-        "gemini-3.1-pro-preview"
-    ]
+    candidates = get_usable_models()
+    if not candidates:
+        candidates = ["gemini-3.8-flash"]
+
     errors = []
-
-    for model_name in preferred_models:
+    for model_name in candidates:
         try:
-            # Flash 모델은 추론(thinking)을 꺼서 1~2초 내 즉각 응답 유도
-            cfg_kwargs = {
-                "temperature": 0.1,
-                "response_mime_type": "application/json" if is_json else None,
-            }
-            if "flash" in model_name:
-                cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
-
+            cfg = types.GenerateContentConfig(
+                temperature=0.1,
+                response_mime_type="application/json" if is_json else None,
+            )
             res = client.models.generate_content(
                 model=model_name,
                 contents=contents,
-                config=types.GenerateContentConfig(**cfg_kwargs)
+                config=cfg
             )
             return res, model_name
         except Exception as e:
-            errors.append(f"[{model_name}] {str(e)}")
+            err_msg = str(e)
+            if "429" in err_msg:
+                errors.append(f"[{model_name}] 일일 무료 한도 초과(429)")
+            else:
+                errors.append(f"[{model_name}] {err_msg[:120]}")
 
-    raise RuntimeError("명함 분석 실패:\n" + "\n".join(errors))
+    raise RuntimeError("사용 가능한 모든 모델의 한도가 소진되었거나 실패했습니다:\n" + "\n".join(errors))
 
 def parse_business_card(image: Image.Image):
     if image.mode != "RGB":
         image = image.convert("RGB")
     
-    # 가로/세로 최대 960px 축소 + JPEG 압축 (PNG 대비 전송 용량 95% 감소)
+    # 960px 축소 + JPEG 압축 (전송 용량 95% 감소)
     img_resized = image.copy()
     img_resized.thumbnail((960, 960))
     buf = io.BytesIO()
