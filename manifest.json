@@ -1,0 +1,13 @@
+{
+  "name": "스마트 명함집",
+  "short_name": "스마트 명함집",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "icons": [
+    {
+      "src": "icon.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}
