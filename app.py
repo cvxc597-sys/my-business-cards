@@ -5,7 +5,9 @@ import gspread
 from oauth2client.service_account import ServiceAccountCredentials
 import pandas as pd
 from PIL import Image
+import io
 import json
+import time
 from datetime import datetime
 
 st.set_page_config(page_title="스마트 현장 명함집", page_icon="📇", layout="centered")
@@ -27,52 +29,46 @@ def init_gsheet():
 api_key = st.secrets["GEMINI_API_KEY"].strip()
 client = genai.Client(api_key=api_key)
 
-@st.cache_data(ttl=3600)
-def get_available_models():
-    models = []
-    try:
-        for m in client.models.list():
-            name = m.name.replace("models/", "")
-            if "gemini" in name and "lite" not in name and "embedding" not in name:
-                models.append(name)
-    except Exception:
-        pass
-    return models
-
+# 초고속 응답 함수 (Flash 모델 최우선 + Thinking 최소화)
 def generate_fast(contents, is_json=False):
     preferred_models = [
         "gemini-3.8-flash",
-        "gemini-3.1-pro-preview",
-        "gemini-3.1-flash"
+        "gemini-3.1-flash",
+        "gemini-3.1-pro-preview"
     ]
-    for m in get_available_models():
-        if m not in preferred_models:
-            preferred_models.append(m)
-
     errors = []
-    cfg = types.GenerateContentConfig(
-        temperature=0.1,
-        response_mime_type="application/json" if is_json else None
-    )
 
     for model_name in preferred_models:
         try:
-            return client.models.generate_content(
+            # Flash 모델은 추론(thinking)을 꺼서 1~2초 내 즉각 응답 유도
+            cfg_kwargs = {
+                "temperature": 0.1,
+                "response_mime_type": "application/json" if is_json else None,
+            }
+            if "flash" in model_name:
+                cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+
+            res = client.models.generate_content(
                 model=model_name,
                 contents=contents,
-                config=cfg
+                config=types.GenerateContentConfig(**cfg_kwargs)
             )
+            return res, model_name
         except Exception as e:
             errors.append(f"[{model_name}] {str(e)}")
 
-    raise RuntimeError("명함 분석 실패:\n" + "\n".join(errors[:3]))
+    raise RuntimeError("명함 분석 실패:\n" + "\n".join(errors))
 
 def parse_business_card(image: Image.Image):
     if image.mode != "RGB":
         image = image.convert("RGB")
     
+    # 가로/세로 최대 960px 축소 + JPEG 압축 (PNG 대비 전송 용량 95% 감소)
     img_resized = image.copy()
-    img_resized.thumbnail((1280, 1280))
+    img_resized.thumbnail((960, 960))
+    buf = io.BytesIO()
+    img_resized.save(buf, format="JPEG", quality=85)
+    img_part = types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg")
         
     prompt = """
     이 명함 이미지에서 정보를 추출해 반드시 아래 JSON 형식으로만 응답해.
@@ -87,8 +83,8 @@ def parse_business_card(image: Image.Image):
         "tag": "업종이나 취급 품목 추정 (예: 전기자재, 발주처, 감리단, 설비, 토목 등)"
     }
     """
-    response = generate_fast(contents=[img_resized, prompt], is_json=True)
-    return json.loads(response.text)
+    response, used_model = generate_fast(contents=[img_part, prompt], is_json=True)
+    return json.loads(response.text), used_model
 
 @st.cache_data(ttl=60)
 def load_cards():
@@ -97,7 +93,6 @@ def load_cards():
     if len(all_values) <= 1:
         return pd.DataFrame(columns=EXPECTED_COLS)
 
-    # 1행 헤더가 조금 다르거나 공백이 있어도 A~I열 순서대로 안전하게 매핑
     rows = []
     for row_vals in all_values[1:]:
         padded = (row_vals + [""] * len(EXPECTED_COLS))[:len(EXPECTED_COLS)]
@@ -127,11 +122,13 @@ with tab1:
         st.image(img, caption="업로드된 명함", use_container_width=True)
         
         if st.button("✨ AI로 명함 정보 추출하기", type="primary", use_container_width=True):
-            with st.spinner("제미나이가 명함을 읽고 있습니다..."):
+            with st.spinner("명함 텍스트를 빠르게 읽고 있습니다..."):
                 try:
-                    parsed = parse_business_card(img)
+                    t0 = time.time()
+                    parsed, used_model = parse_business_card(img)
+                    elapsed = time.time() - t0
                     st.session_state["parsed_card"] = parsed
-                    st.success("인식 완료! 아래 내용을 확인하고 저장하세요.")
+                    st.success(f"인식 완료! ({elapsed:.1f}초 소요 / {used_model})")
                 except Exception as e:
                     st.error(str(e))
 
@@ -262,5 +259,5 @@ with tab3:
                 [사용자 질문]
                 {ai_query}
                 """
-                res = generate_fast(contents=prompt, is_json=False)
+                res, _ = generate_fast(contents=prompt, is_json=False)
                 st.markdown(res.text)
