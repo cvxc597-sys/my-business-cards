@@ -1,4 +1,5 @@
 import os
+import re
 import io
 import json
 import time
@@ -130,7 +131,36 @@ def load_cards():
     df["_sheet_row"] = range(2, len(df) + 2)
     return df
 
-# 상단 타이틀 (한 번만 표시)
+def normalize_phone(phone_str: str) -> str:
+    return re.sub(r"\D", "", str(phone_str or ""))
+
+def find_duplicates(df: pd.DataFrame, name: str, mobile: str):
+    if df.empty:
+        return []
+    clean_name = str(name or "").strip()
+    clean_mobile = normalize_phone(mobile)
+    matches = []
+
+    for _, r in df.iterrows():
+        ex_name = str(r.get("이름", "")).strip()
+        ex_mobile = normalize_phone(r.get("휴대폰", ""))
+        reasons = []
+        if clean_mobile and ex_mobile and clean_mobile == ex_mobile:
+            reasons.append("동일 휴대폰 번호")
+        if clean_name and ex_name and clean_name == ex_name:
+            reasons.append("동일 이름")
+        if reasons:
+            matches.append({
+                "reason": " + ".join(reasons),
+                "name": ex_name,
+                "title": str(r.get("직책", "")).strip(),
+                "company": str(r.get("회사명", "")).strip(),
+                "mobile": str(r.get("휴대폰", "")).strip(),
+                "tag": str(r.get("공종태그", "")).strip(),
+            })
+    return matches
+
+# 상단 타이틀
 if isinstance(APP_ICON, Image.Image):
     h_col1, h_col2 = st.columns([1, 7])
     h_col1.image(APP_ICON, width=52)
@@ -168,6 +198,17 @@ with tab1:
 
     if "parsed_card" in st.session_state:
         data = st.session_state["parsed_card"]
+        existing_df = load_cards()
+
+        # AI 추출 직후 사전 중복 감지 안내
+        pre_dups = find_duplicates(existing_df, data.get("name", ""), data.get("mobile", ""))
+        if pre_dups:
+            dup_lines = [
+                f"- **[{d['reason']}]** {d['name']} {d['title']} ({d['company']} / {d['mobile']})"
+                for d in pre_dups
+            ]
+            st.warning("⚠️ 이미 명함집에 유사한 연락처 또는 이름이 등록되어 있습니다:\n" + "\n".join(dup_lines))
+
         with st.form("save_card_form"):
             col1, col2 = st.columns(2)
             name = col1.text_input("이름 *", value=data.get("name", ""))
@@ -181,20 +222,34 @@ with tab1:
             email = st.text_input("이메일", value=data.get("email", ""))
             tag = st.text_input("공종/분류 태그 (예: 전기자재, 감리단, 소방, 스노우멜팅)", value=data.get("tag", ""))
             memo = st.text_area("현장 미팅 메모 / 취급 품목", placeholder="예: 26년 11월 현장 미팅, 난연전선 및 ELP관 단가 문의")
+            allow_duplicate = st.checkbox("중복 확인 완료 (동명이인이거나 새로 추가 저장 허용)")
             
             submitted = st.form_submit_button("💾 구글 시트에 영구 저장", type="primary", use_container_width=True)
             if submitted:
-                if not name:
+                if not name.strip():
                     st.warning("이름은 필수 입력 항목입니다.")
                 else:
-                    sheet = init_gsheet()
-                    today = datetime.now().strftime("%Y-%m-%d")
-                    row = [today, name, title, company, mobile, tel, email, tag, memo]
-                    sheet.append_row(row)
-                    st.cache_data.clear()
-                    del st.session_state["parsed_card"]
-                    st.success(f"**{name}**님의 명함이 저장되었습니다!")
-                    st.rerun()
+                    dups = find_duplicates(existing_df, name, mobile)
+                    if dups and not allow_duplicate:
+                        dup_details = "\n".join([
+                            f"- **[{d['reason']}]** {d['name']} {d['title']} | {d['company']} | {d['mobile']} (`{d['tag']}`)"
+                            for d in dups
+                        ])
+                        st.error(
+                            "🚨 **중복된 명함이 발견되어 저장이 보류되었습니다!**\n\n"
+                            f"{dup_details}\n\n"
+                            "기존 정보를 수정하려면 **'🔍 명함 검색 & 조회'** 탭을 이용하시고, "
+                            "새로 추가해야 한다면 위 **'중복 확인 완료'** 체크박스를 선택한 뒤 다시 저장해 주세요."
+                        )
+                    else:
+                        sheet = init_gsheet()
+                        today = datetime.now().strftime("%Y-%m-%d")
+                        row = [today, name.strip(), title.strip(), company.strip(), mobile.strip(), tel.strip(), email.strip(), tag.strip(), memo.strip()]
+                        sheet.append_row(row)
+                        st.cache_data.clear()
+                        del st.session_state["parsed_card"]
+                        st.success(f"**{name}**님의 명함이 저장되었습니다!")
+                        st.rerun()
 
 # --- 탭 2: 명함 검색 & 조회 (수정/삭제 포함) ---
 with tab2:
