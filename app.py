@@ -10,6 +10,8 @@ from datetime import datetime
 
 st.set_page_config(page_title="스마트 현장 명함집", page_icon="📇", layout="centered")
 
+EXPECTED_COLS = ["등록일", "이름", "직책", "회사명", "휴대폰", "회사전화", "이메일", "공종태그", "메모"]
+
 @st.cache_resource
 def init_gsheet():
     scope = [
@@ -25,7 +27,6 @@ def init_gsheet():
 api_key = st.secrets["GEMINI_API_KEY"].strip()
 client = genai.Client(api_key=api_key)
 
-# 사용 가능한 최신 모델 목록 캐싱 (폴백용)
 @st.cache_data(ttl=3600)
 def get_available_models():
     models = []
@@ -38,14 +39,12 @@ def get_available_models():
         pass
     return models
 
-# 빠른 응답을 위한 멀티 폴백 함수 (lite 모델 제외)
 def generate_fast(contents, is_json=False):
     preferred_models = [
         "gemini-3.8-flash",
         "gemini-3.1-pro-preview",
         "gemini-3.1-flash"
     ]
-    # 기본 목록 뒤에 실제 계정에서 조회된 비-lite 모델 추가
     for m in get_available_models():
         if m not in preferred_models:
             preferred_models.append(m)
@@ -72,7 +71,6 @@ def parse_business_card(image: Image.Image):
     if image.mode != "RGB":
         image = image.convert("RGB")
     
-    # 속도 최적화를 위해 이미지 최대 크기를 1280px로 리사이징
     img_resized = image.copy()
     img_resized.thumbnail((1280, 1280))
         
@@ -95,13 +93,25 @@ def parse_business_card(image: Image.Image):
 @st.cache_data(ttl=60)
 def load_cards():
     sheet = init_gsheet()
-    records = sheet.get_all_records()
-    return pd.DataFrame(records)
+    all_values = sheet.get_all_values()
+    if len(all_values) <= 1:
+        return pd.DataFrame(columns=EXPECTED_COLS)
+
+    # 1행 헤더가 조금 다르거나 공백이 있어도 A~I열 순서대로 안전하게 매핑
+    rows = []
+    for row_vals in all_values[1:]:
+        padded = (row_vals + [""] * len(EXPECTED_COLS))[:len(EXPECTED_COLS)]
+        rows.append(padded)
+
+    df = pd.DataFrame(rows, columns=EXPECTED_COLS)
+    df["_sheet_row"] = range(2, len(df) + 2)
+    return df
 
 st.title("📇 나만의 스마트 명함집")
 
 tab1, tab2, tab3 = st.tabs(["📸 명함 등록", "🔍 명함 검색 & 조회", "🤖 AI 비서 찾기"])
 
+# --- 탭 1: 명함 등록 ---
 with tab1:
     st.subheader("새 명함 스캔 및 저장")
     input_method = st.radio("입력 방식 선택", ["앨범에서 사진 업로드", "카메라로 직접 촬영"], horizontal=True)
@@ -155,6 +165,7 @@ with tab1:
                     st.success(f"**{name}**님의 명함이 저장되었습니다!")
                     st.rerun()
 
+# --- 탭 2: 명함 검색 & 조회 (수정/삭제 포함) ---
 with tab2:
     df = load_cards()
     if df.empty:
@@ -162,30 +173,72 @@ with tab2:
     else:
         search_q = st.text_input("빠른 키워드 검색 (이름, 회사, 태그, 메모 등)", placeholder="예: 전기, 김부장, 케이블...")
         if search_q:
-            mask = df.astype(str).apply(lambda x: x.str.contains(search_q, case=False, na=False)).any(axis=1)
+            search_cols = [c for c in df.columns if c != "_sheet_row"]
+            mask = df[search_cols].astype(str).apply(lambda x: x.str.contains(search_q, case=False, na=False)).any(axis=1)
             filtered_df = df[mask]
         else:
             filtered_df = df
 
         st.caption(f"총 {len(filtered_df)}명의 명함")
         
-        for idx, row in filtered_df.iloc[::-1].iterrows():
+        for _, row in filtered_df.iloc[::-1].iterrows():
+            sheet_row = int(row["_sheet_row"])
             with st.container(border=True):
                 c1, c2 = st.columns([3, 1])
-                c1.markdown(f"### {row['이름']} `{row['직책']}`")
-                c1.markdown(f"**{row['회사명']}** | 🏷️ `{row['공종태그']}`")
-                if row['메모']:
-                    c1.caption(f"📝 {row['메모']}")
+                c1.markdown(f"### {row.get('이름', '')} `{row.get('직책', '')}`")
+                c1.markdown(f"**{row.get('회사명', '')}** | 🏷️ `{row.get('공종태그', '')}`")
+                if row.get("메모"):
+                    c1.caption(f"📝 {row.get('메모')}")
+                if row.get("회사전화"):
+                    c1.caption(f"☎️ 유선: {row.get('회사전화')}")
                 
-                phone_clean = str(row['휴대폰']).replace("-", "").strip()
+                phone_clean = str(row.get("휴대폰", "")).replace("-", "").strip()
                 if phone_clean:
                     c2.link_button("📞 전화", f"tel:{phone_clean}", use_container_width=True)
-                if row['이메일']:
-                    c2.caption(f"✉️ {row['이메일']}")
+                if row.get("이메일"):
+                    c2.caption(f"✉️ {row.get('이메일')}")
 
-        csv = filtered_df.to_csv(index=False).encode("utf-8-sig")
+                with st.expander("✏️ 수정 / 🗑️ 삭제"):
+                    with st.form(key=f"edit_form_{sheet_row}"):
+                        ec1, ec2 = st.columns(2)
+                        e_name = ec1.text_input("이름 *", value=str(row.get("이름", "")))
+                        e_title = ec2.text_input("직책/부서", value=str(row.get("직책", "")))
+                        e_company = st.text_input("회사명", value=str(row.get("회사명", "")))
+                        
+                        ec3, ec4 = st.columns(2)
+                        e_mobile = ec3.text_input("휴대폰", value=str(row.get("휴대폰", "")))
+                        e_tel = ec4.text_input("유선전화", value=str(row.get("회사전화", "")))
+                        
+                        e_email = st.text_input("이메일", value=str(row.get("이메일", "")))
+                        e_tag = st.text_input("공종/분류 태그", value=str(row.get("공종태그", "")))
+                        e_memo = st.text_area("현장 미팅 메모", value=str(row.get("메모", "")))
+                        
+                        update_btn = st.form_submit_button("💾 수정 내용 저장", type="primary", use_container_width=True)
+                        if update_btn:
+                            if not e_name.strip():
+                                st.warning("이름은 비워둘 수 없습니다.")
+                            else:
+                                sheet = init_gsheet()
+                                updated_values = [[e_name, e_title, e_company, e_mobile, e_tel, e_email, e_tag, e_memo]]
+                                sheet.update(range_name=f"B{sheet_row}:I{sheet_row}", values=updated_values)
+                                st.cache_data.clear()
+                                st.success(f"**{e_name}**님의 정보가 수정되었습니다.")
+                                st.rerun()
+
+                    dc1, dc2 = st.columns([2, 1])
+                    confirm_del = dc1.checkbox("이 명함을 영구 삭제합니다", key=f"confirm_del_{sheet_row}")
+                    if dc2.button("🗑️ 삭제", key=f"del_btn_{sheet_row}", use_container_width=True, disabled=not confirm_del):
+                        sheet = init_gsheet()
+                        sheet.delete_rows(sheet_row)
+                        st.cache_data.clear()
+                        st.success("명함이 삭제되었습니다.")
+                        st.rerun()
+
+        export_df = filtered_df.drop(columns=["_sheet_row"])
+        csv = export_df.to_csv(index=False).encode("utf-8-sig")
         st.download_button("📥 전체 명함 엑셀(CSV) 다운로드", data=csv, file_name="내_명함집_백업.csv", mime="text/csv")
 
+# --- 탭 3: AI 자연어 비서 ---
 with tab3:
     st.subheader("자연어로 명함 찾기")
     st.caption("예: '스노우멜팅 히팅케이블 견적 받았던 곳 연락처 알려줘', '감리단 소속 사람들 쭉 뽑아줘'")
@@ -197,7 +250,8 @@ with tab3:
             st.warning("저장된 명함 데이터가 없습니다.")
         else:
             with st.spinner("명함첩을 뒤져보는 중..."):
-                cards_json = df.to_json(orient="records", force_ascii=False)
+                clean_df = df.drop(columns=["_sheet_row"])
+                cards_json = clean_df.to_json(orient="records", force_ascii=False)
                 prompt = f"""
                 아래는 사용자의 명함 데이터베이스(JSON)입니다.
                 사용자의 질문에 가장 적합한 명함을 찾아 이름, 직책, 회사, 연락처, 관련 메모를 깔끔하게 정리해서 답변해줘.
