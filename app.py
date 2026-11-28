@@ -25,22 +25,39 @@ def init_gsheet():
 api_key = st.secrets["GEMINI_API_KEY"].strip()
 client = genai.Client(api_key=api_key)
 
-# 빠른 응답을 위한 멀티 폴백 함수 (lite 제외, 불필요한 전체 탐색 제거)
+# 사용 가능한 최신 모델 목록 캐싱 (폴백용)
+@st.cache_data(ttl=3600)
+def get_available_models():
+    models = []
+    try:
+        for m in client.models.list():
+            name = m.name.replace("models/", "")
+            if "gemini" in name and "lite" not in name and "embedding" not in name:
+                models.append(name)
+    except Exception:
+        pass
+    return models
+
+# 빠른 응답을 위한 멀티 폴백 함수 (lite 모델 제외)
 def generate_fast(contents, is_json=False):
     preferred_models = [
-        "gemini-2.5-flash",
-        "gemini-3-flash-preview",
-        "gemini-2.5-pro"
+        "gemini-3.8-flash",
+        "gemini-3.1-pro-preview",
+        "gemini-3.1-flash"
     ]
+    # 기본 목록 뒤에 실제 계정에서 조회된 비-lite 모델 추가
+    for m in get_available_models():
+        if m not in preferred_models:
+            preferred_models.append(m)
+
     errors = []
+    cfg = types.GenerateContentConfig(
+        temperature=0.1,
+        response_mime_type="application/json" if is_json else None
+    )
 
     for model_name in preferred_models:
         try:
-            cfg = types.GenerateContentConfig(
-                temperature=0.1,
-                response_mime_type="application/json" if is_json else None,
-                thinking_config=types.ThinkingConfig(thinking_budget=0) if "2.5" in model_name else None
-            )
             return client.models.generate_content(
                 model=model_name,
                 contents=contents,
@@ -49,13 +66,13 @@ def generate_fast(contents, is_json=False):
         except Exception as e:
             errors.append(f"[{model_name}] {str(e)}")
 
-    raise RuntimeError("명함 분석 실패:\n" + "\n".join(errors))
+    raise RuntimeError("명함 분석 실패:\n" + "\n".join(errors[:3]))
 
 def parse_business_card(image: Image.Image):
     if image.mode != "RGB":
         image = image.convert("RGB")
     
-    # 속도 최적화를 위해 이미지 최대 크기를 1280px로 리사이징 (OCR 정확도 유지)
+    # 속도 최적화를 위해 이미지 최대 크기를 1280px로 리사이징
     img_resized = image.copy()
     img_resized.thumbnail((1280, 1280))
         
