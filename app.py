@@ -12,8 +12,13 @@ import pandas as pd
 from PIL import Image
 
 # icon.png 파일이 있으면 커스텀 아이콘 사용, 없으면 기본 이모지 사용
-APP_ICON = "icon.png" if os.path.exists("icon.png") else "📇"
-st.set_page_config(page_title="스마트 현장 명함집", page_icon=APP_ICON, layout="centered")
+APP_ICON = "📇"
+if isinstance(APP_ICON, Image.Image):
+    h_col1, h_col2 = st.columns([1, 7])
+    h_col1.image(APP_ICON, width=52)
+    h_col2.title("나만의 스마트 명함집")
+else:
+    st.title("📇 나만의 스마트 명함집")
 
 EXPECTED_COLS = ["등록일", "이름", "직책", "회사명", "휴대폰", "회사전화", "이메일", "공종태그", "메모"]
 
