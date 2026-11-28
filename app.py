@@ -144,6 +144,27 @@ def parse_business_card(image: Image.Image):
     response, used_model = generate_fast(contents=[img_part, prompt], is_json=True)
     return json.loads(response.text), used_model
 
+def parse_contact_text(raw_text: str):
+    prompt = f"""
+    아래 카카오톡이나 문자로 전달받은 연락처 텍스트에서 정보를 추출해 반드시 아래 JSON 형식으로만 응답해.
+    정보가 없는 항목은 빈 문자열("")로 둬.
+    {{
+        "name": "이름",
+        "title": "직책/부서",
+        "company": "회사명",
+        "mobile": "휴대폰 번호 (010-XXXX-XXXX 형식)",
+        "tel": "유선전화/팩스 번호",
+        "email": "이메일 주소",
+        "tag": "업종이나 취급 품목 추정 (예: 전기자재, 발주처, 감리단, 설비, 토목, 소방, 스노우멜팅 등)",
+        "memo": "연락처 외에 텍스트에 포함된 용건, 취급 품목, 현장명 등 참고 메모"
+    }}
+
+    [전달받은 텍스트]
+    {raw_text}
+    """
+    response, used_model = generate_fast(contents=prompt, is_json=True)
+    return json.loads(response.text), used_model
+
 @st.cache_data(ttl=60)
 def load_cards():
     sheet = init_gsheet()
@@ -221,7 +242,28 @@ with tab1:
     is_manual_mode = (input_method == "✍️ 사진 없이 직접 입력")
     uploaded_file = None
 
-    if not is_manual_mode:
+    if is_manual_mode:
+        with st.container(border=True):
+            raw_contact_text = st.text_area(
+                "📋 카톡·문자 연락처 붙여넣기 (선택사항)",
+                placeholder="예: 홍길동 과장 / (주)한국전기 / 010-1234-5678 / F-CV 케이블 및 ELP관 견적 담당",
+                height=95
+            )
+            if st.button("✨ 텍스트에서 정보 자동 추출하기", use_container_width=True):
+                if not raw_contact_text.strip():
+                    st.warning("붙여넣은 연락처 텍스트가 없습니다.")
+                else:
+                    with st.spinner("텍스트에서 이름·회사·연락처를 분류하고 있습니다..."):
+                        try:
+                            t0 = time.time()
+                            parsed_txt, used_model = parse_contact_text(raw_contact_text.strip())
+                            elapsed = time.time() - t0
+                            st.session_state["manual_parsed_card"] = parsed_txt
+                            st.session_state["manual_parse_cnt"] = st.session_state.get("manual_parse_cnt", 0) + 1
+                            st.success(f"자동 분류 완료! ({elapsed:.1f}초 소요 / {used_model})")
+                        except Exception as e:
+                            st.error(str(e))
+    else:
         if input_method == "앨범에서 사진 업로드":
             uploaded_file = st.file_uploader("명함 사진을 선택하세요", type=["jpg", "jpeg", "png"])
         else:
@@ -246,11 +288,15 @@ with tab1:
     show_form = is_manual_mode or ("parsed_card" in st.session_state)
 
     if show_form:
-        data = {} if is_manual_mode else st.session_state.get("parsed_card", {})
+        if is_manual_mode:
+            data = st.session_state.get("manual_parsed_card", {})
+        else:
+            data = st.session_state.get("parsed_card", {})
+
         existing_df = load_cards()
 
-        # 사진 인식 모드일 때 추출 직후 사전 중복 감지 안내
-        if not is_manual_mode:
+        # AI 추출 데이터가 있을 때 사전 중복 감지 안내
+        if data:
             pre_dups = find_duplicates(existing_df, data.get("name", ""), data.get("mobile", ""))
             if pre_dups:
                 dup_lines = [
@@ -264,7 +310,9 @@ with tab1:
         preselected_tags = [t for t in ai_tags_raw if t in available_tags]
         extra_ai_tags = ", ".join([t for t in ai_tags_raw if t not in available_tags])
 
-        form_key = "save_manual_card_form" if is_manual_mode else "save_card_form"
+        parse_cnt = st.session_state.get("manual_parse_cnt", 0)
+        form_key = f"save_manual_card_form_{parse_cnt}" if is_manual_mode else "save_card_form"
+
         with st.form(form_key, clear_on_submit=is_manual_mode):
             col1, col2 = st.columns(2)
             name = col1.text_input("이름 *", value=data.get("name", ""), placeholder="예: 홍길동")
@@ -273,7 +321,7 @@ with tab1:
             
             col3, col4 = st.columns(2)
             mobile = col3.text_input("휴대폰", value=data.get("mobile", ""), placeholder="010-0000-0000")
-            tel = col4.text_input("유선전화", value=data.get("tel", ""), placeholder="02-000-0000")
+            tel = col4.text_input("유선전화", value=data.get("tel", ""), placeholder="02-0000-0000")
             
             email = st.text_input("이메일", value=data.get("email", ""), placeholder="example@company.co.kr")
 
@@ -290,7 +338,11 @@ with tab1:
                 placeholder="예: 수배전반, 조명"
             )
 
-            memo = st.text_area("현장 미팅 메모 / 취급 품목", placeholder="예: 카톡으로 전달받은 담당자 연락처, F-CV 케이블 단가 문의")
+            memo = st.text_area(
+                "현장 미팅 메모 / 취급 품목",
+                value=data.get("memo", ""),
+                placeholder="예: 카톡으로 전달받은 담당자 연락처, F-CV 케이블 단가 문의"
+            )
             allow_duplicate = st.checkbox("중복 확인 완료 (동명이인이거나 새로 추가 저장 허용)")
             
             btn_label = "💾 구글 시트에 영구 저장" if is_manual_mode else "💾 구글 시트에 영구 저장 (사진 포함)"
@@ -343,6 +395,7 @@ with tab1:
                         sheet.append_row(row)
                         st.cache_data.clear()
                         st.session_state.pop("parsed_card", None)
+                        st.session_state.pop("manual_parsed_card", None)
                         st.session_state.pop("card_thumb_b64", None)
                         st.success(f"**{name}**님의 연락처가 저장되었습니다!")
                         st.rerun()
