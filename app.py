@@ -105,7 +105,6 @@ def encode_card_thumbnail(image: Image.Image) -> str:
         buf = io.BytesIO()
         thumb.save(buf, format="JPEG", quality=q, optimize=True)
         b64_str = base64.b64encode(buf.getvalue()).decode("ascii")
-        # 구글 시트 단일 셀 50,000자 제한 이내로 안전하게 유지
         if len(b64_str) <= 45000:
             return b64_str
     return ""
@@ -212,60 +211,71 @@ tab1, tab2, tab3 = st.tabs(["📸 명함 등록", "🔍 명함 검색 & 조회",
 
 # --- 탭 1: 명함 등록 ---
 with tab1:
-    st.subheader("새 명함 스캔 및 저장")
-    input_method = st.radio("입력 방식 선택", ["앨범에서 사진 업로드", "카메라로 직접 촬영"], horizontal=True)
-    
+    st.subheader("새 명함 등록")
+    input_method = st.radio(
+        "입력 방식 선택",
+        ["앨범에서 사진 업로드", "카메라로 직접 촬영", "✍️ 사진 없이 직접 입력"],
+        horizontal=True
+    )
+
+    is_manual_mode = (input_method == "✍️ 사진 없이 직접 입력")
     uploaded_file = None
-    if input_method == "앨범에서 사진 업로드":
-        uploaded_file = st.file_uploader("명함 사진을 선택하세요", type=["jpg", "jpeg", "png"])
-    else:
-        uploaded_file = st.camera_input("명함을 프레임에 맞춰 촬영하세요")
 
-    if uploaded_file is not None:
-        img = Image.open(uploaded_file)
-        st.image(img, caption="업로드된 명함", use_container_width=True)
-        
-        if st.button("✨ AI로 명함 정보 추출하기", type="primary", use_container_width=True):
-            with st.spinner("명함 텍스트를 빠르게 읽고 있습니다..."):
-                try:
-                    t0 = time.time()
-                    parsed, used_model = parse_business_card(img)
-                    elapsed = time.time() - t0
-                    st.session_state["parsed_card"] = parsed
-                    st.session_state["card_thumb_b64"] = encode_card_thumbnail(img)
-                    st.success(f"인식 완료! ({elapsed:.1f}초 소요 / {used_model})")
-                except Exception as e:
-                    st.error(str(e))
+    if not is_manual_mode:
+        if input_method == "앨범에서 사진 업로드":
+            uploaded_file = st.file_uploader("명함 사진을 선택하세요", type=["jpg", "jpeg", "png"])
+        else:
+            uploaded_file = st.camera_input("명함을 프레임에 맞춰 촬영하세요")
 
-    if "parsed_card" in st.session_state:
-        data = st.session_state["parsed_card"]
+        if uploaded_file is not None:
+            img = Image.open(uploaded_file)
+            st.image(img, caption="업로드된 명함", use_container_width=True)
+            
+            if st.button("✨ AI로 명함 정보 추출하기", type="primary", use_container_width=True):
+                with st.spinner("명함 텍스트를 빠르게 읽고 있습니다..."):
+                    try:
+                        t0 = time.time()
+                        parsed, used_model = parse_business_card(img)
+                        elapsed = time.time() - t0
+                        st.session_state["parsed_card"] = parsed
+                        st.session_state["card_thumb_b64"] = encode_card_thumbnail(img)
+                        st.success(f"인식 완료! ({elapsed:.1f}초 소요 / {used_model})")
+                    except Exception as e:
+                        st.error(str(e))
+
+    show_form = is_manual_mode or ("parsed_card" in st.session_state)
+
+    if show_form:
+        data = {} if is_manual_mode else st.session_state.get("parsed_card", {})
         existing_df = load_cards()
 
-        # AI 추출 직후 사전 중복 감지 안내
-        pre_dups = find_duplicates(existing_df, data.get("name", ""), data.get("mobile", ""))
-        if pre_dups:
-            dup_lines = [
-                f"- **[{d['reason']}]** {d['name']} {d['title']} ({d['company']} / {d['mobile']})"
-                for d in pre_dups
-            ]
-            st.warning("⚠️ 이미 명함집에 유사한 연락처 또는 이름이 등록되어 있습니다:\n" + "\n".join(dup_lines))
+        # 사진 인식 모드일 때 추출 직후 사전 중복 감지 안내
+        if not is_manual_mode:
+            pre_dups = find_duplicates(existing_df, data.get("name", ""), data.get("mobile", ""))
+            if pre_dups:
+                dup_lines = [
+                    f"- **[{d['reason']}]** {d['name']} {d['title']} ({d['company']} / {d['mobile']})"
+                    for d in pre_dups
+                ]
+                st.warning("⚠️ 이미 명함집에 유사한 연락처 또는 이름이 등록되어 있습니다:\n" + "\n".join(dup_lines))
 
         available_tags = get_all_tags(existing_df, include_defaults=True)
         ai_tags_raw = [t.strip() for t in str(data.get("tag", "")).split(",") if t.strip()]
         preselected_tags = [t for t in ai_tags_raw if t in available_tags]
         extra_ai_tags = ", ".join([t for t in ai_tags_raw if t not in available_tags])
 
-        with st.form("save_card_form"):
+        form_key = "save_manual_card_form" if is_manual_mode else "save_card_form"
+        with st.form(form_key, clear_on_submit=is_manual_mode):
             col1, col2 = st.columns(2)
-            name = col1.text_input("이름 *", value=data.get("name", ""))
-            title = col2.text_input("직책/부서", value=data.get("title", ""))
-            company = st.text_input("회사명", value=data.get("company", ""))
+            name = col1.text_input("이름 *", value=data.get("name", ""), placeholder="예: 홍길동")
+            title = col2.text_input("직책/부서", value=data.get("title", ""), placeholder="예: 공무과장 / 현장소장")
+            company = st.text_input("회사명", value=data.get("company", ""), placeholder="예: (주)한국전기")
             
             col3, col4 = st.columns(2)
-            mobile = col3.text_input("휴대폰", value=data.get("mobile", ""))
-            tel = col4.text_input("유선전화", value=data.get("tel", ""))
+            mobile = col3.text_input("휴대폰", value=data.get("mobile", ""), placeholder="010-0000-0000")
+            tel = col4.text_input("유선전화", value=data.get("tel", ""), placeholder="02-000-0000")
             
-            email = st.text_input("이메일", value=data.get("email", ""))
+            email = st.text_input("이메일", value=data.get("email", ""), placeholder="example@company.co.kr")
 
             t_col1, t_col2 = st.columns([3, 2])
             selected_tags = t_col1.multiselect(
@@ -280,10 +290,11 @@ with tab1:
                 placeholder="예: 수배전반, 조명"
             )
 
-            memo = st.text_area("현장 미팅 메모 / 취급 품목", placeholder="예: 26년 11월 현장 미팅, 난연전선 및 ELP관 단가 문의")
+            memo = st.text_area("현장 미팅 메모 / 취급 품목", placeholder="예: 카톡으로 전달받은 담당자 연락처, F-CV 케이블 단가 문의")
             allow_duplicate = st.checkbox("중복 확인 완료 (동명이인이거나 새로 추가 저장 허용)")
             
-            submitted = st.form_submit_button("💾 구글 시트에 영구 저장 (사진 포함)", type="primary", use_container_width=True)
+            btn_label = "💾 구글 시트에 영구 저장" if is_manual_mode else "💾 구글 시트에 영구 저장 (사진 포함)"
+            submitted = st.form_submit_button(btn_label, type="primary", use_container_width=True)
             if submitted:
                 if not name.strip():
                     st.warning("이름은 필수 입력 항목입니다.")
@@ -308,9 +319,12 @@ with tab1:
                                 merged_tags.append(ct_clean)
                         final_tag_str = ", ".join(merged_tags)
 
-                        thumb_b64 = st.session_state.get("card_thumb_b64", "")
-                        if not thumb_b64 and uploaded_file is not None:
-                            thumb_b64 = encode_card_thumbnail(Image.open(uploaded_file))
+                        if is_manual_mode:
+                            thumb_b64 = ""
+                        else:
+                            thumb_b64 = st.session_state.get("card_thumb_b64", "")
+                            if not thumb_b64 and uploaded_file is not None:
+                                thumb_b64 = encode_card_thumbnail(Image.open(uploaded_file))
 
                         sheet = init_gsheet()
                         today = datetime.now().strftime("%Y-%m-%d")
@@ -328,9 +342,9 @@ with tab1:
                         ]
                         sheet.append_row(row)
                         st.cache_data.clear()
-                        del st.session_state["parsed_card"]
+                        st.session_state.pop("parsed_card", None)
                         st.session_state.pop("card_thumb_b64", None)
-                        st.success(f"**{name}**님의 명함과 사진이 저장되었습니다!")
+                        st.success(f"**{name}**님의 연락처가 저장되었습니다!")
                         st.rerun()
 
 # --- 탭 2: 명함 검색 & 조회 (공종태그 필터 + 전화/문자 + 원본 사진 보기 + 수정/삭제) ---
