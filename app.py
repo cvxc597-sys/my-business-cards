@@ -11,14 +11,15 @@ from oauth2client.service_account import ServiceAccountCredentials
 import pandas as pd
 from PIL import Image
 
-# icon.png 파일이 있으면 커스텀 아이콘 사용, 없으면 기본 이모지 사용
+# icon.png(WebP 포함)가 있으면 이미지 객체로 로드, 없으면 기본 이모지 사용
 APP_ICON = "📇"
-if isinstance(APP_ICON, Image.Image):
-    h_col1, h_col2 = st.columns([1, 7])
-    h_col1.image(APP_ICON, width=52)
-    h_col2.title("나만의 스마트 명함집")
-else:
-    st.title("📇 나만의 스마트 명함집")
+if os.path.exists("icon.png"):
+    try:
+        APP_ICON = Image.open("icon.png")
+    except Exception:
+        pass
+
+st.set_page_config(page_title="스마트 현장 명함집", page_icon=APP_ICON, layout="centered")
 
 EXPECTED_COLS = ["등록일", "이름", "직책", "회사명", "휴대폰", "회사전화", "이메일", "공종태그", "메모"]
 
@@ -129,10 +130,10 @@ def load_cards():
     df["_sheet_row"] = range(2, len(df) + 2)
     return df
 
-# 상단 타이틀 (icon.png가 있으면 제목 옆에 아이콘도 함께 표시)
-if os.path.exists("icon.png"):
+# 상단 타이틀 (한 번만 표시)
+if isinstance(APP_ICON, Image.Image):
     h_col1, h_col2 = st.columns([1, 7])
-    h_col1.image("icon.png", width=52)
+    h_col1.image(APP_ICON, width=52)
     h_col2.title("나만의 스마트 명함집")
 else:
     st.title("📇 나만의 스마트 명함집")
