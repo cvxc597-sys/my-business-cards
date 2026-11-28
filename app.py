@@ -23,6 +23,10 @@ if os.path.exists("icon.png"):
 st.set_page_config(page_title="스마트 현장 명함집", page_icon=APP_ICON, layout="centered")
 
 EXPECTED_COLS = ["등록일", "이름", "직책", "회사명", "휴대폰", "회사전화", "이메일", "공종태그", "메모"]
+DEFAULT_TAGS = [
+    "전기자재", "감리단", "발주처", "설비", "소방",
+    "토목", "건축", "통신", "스노우멜팅", "협력업체"
+]
 
 @st.cache_resource
 def init_gsheet():
@@ -109,7 +113,7 @@ def parse_business_card(image: Image.Image):
         "mobile": "휴대폰 번호 (010-XXXX-XXXX 형식)",
         "tel": "유선전화/팩스 번호",
         "email": "이메일 주소",
-        "tag": "업종이나 취급 품목 추정 (예: 전기자재, 발주처, 감리단, 설비, 토목 등)"
+        "tag": "업종이나 취급 품목 추정 (예: 전기자재, 발주처, 감리단, 설비, 토목, 소방, 스노우멜팅 등)"
     }
     """
     response, used_model = generate_fast(contents=[img_part, prompt], is_json=True)
@@ -130,6 +134,16 @@ def load_cards():
     df = pd.DataFrame(rows, columns=EXPECTED_COLS)
     df["_sheet_row"] = range(2, len(df) + 2)
     return df
+
+def get_all_tags(df: pd.DataFrame, include_defaults: bool = True) -> list:
+    tag_set = set(DEFAULT_TAGS) if include_defaults else set()
+    if not df.empty and "공종태그" in df.columns:
+        for raw_tag in df["공종태그"].dropna().astype(str):
+            for t in raw_tag.split(","):
+                t_clean = t.strip()
+                if t_clean:
+                    tag_set.add(t_clean)
+    return sorted(tag_set)
 
 def normalize_phone(phone_str: str) -> str:
     return re.sub(r"\D", "", str(phone_str or ""))
@@ -209,6 +223,12 @@ with tab1:
             ]
             st.warning("⚠️ 이미 명함집에 유사한 연락처 또는 이름이 등록되어 있습니다:\n" + "\n".join(dup_lines))
 
+        # 공종태그 선택 옵션 준비 (기존 등록 태그 + 기본 현장 태그)
+        available_tags = get_all_tags(existing_df, include_defaults=True)
+        ai_tags_raw = [t.strip() for t in str(data.get("tag", "")).split(",") if t.strip()]
+        preselected_tags = [t for t in ai_tags_raw if t in available_tags]
+        extra_ai_tags = ", ".join([t for t in ai_tags_raw if t not in available_tags])
+
         with st.form("save_card_form"):
             col1, col2 = st.columns(2)
             name = col1.text_input("이름 *", value=data.get("name", ""))
@@ -220,7 +240,21 @@ with tab1:
             tel = col4.text_input("유선전화", value=data.get("tel", ""))
             
             email = st.text_input("이메일", value=data.get("email", ""))
-            tag = st.text_input("공종/분류 태그 (예: 전기자재, 감리단, 소방, 스노우멜팅)", value=data.get("tag", ""))
+
+            # 공종태그 간편 선택 + 직접 추가 입력
+            t_col1, t_col2 = st.columns([3, 2])
+            selected_tags = t_col1.multiselect(
+                "🏷️ 공종/분류 태그 선택 (복수 선택 가능)",
+                options=available_tags,
+                default=preselected_tags,
+                placeholder="자주 쓰는 공종을 선택하세요"
+            )
+            custom_tag_input = t_col2.text_input(
+                "새 공종태그 추가 입력",
+                value=extra_ai_tags,
+                placeholder="예: 수배전반, 조명"
+            )
+
             memo = st.text_area("현장 미팅 메모 / 취급 품목", placeholder="예: 26년 11월 현장 미팅, 난연전선 및 ELP관 단가 문의")
             allow_duplicate = st.checkbox("중복 확인 완료 (동명이인이거나 새로 추가 저장 허용)")
             
@@ -242,9 +276,17 @@ with tab1:
                             "새로 추가해야 한다면 위 **'중복 확인 완료'** 체크박스를 선택한 뒤 다시 저장해 주세요."
                         )
                     else:
+                        # 선택된 태그와 직접 입력한 새 태그를 중복 없이 합침
+                        merged_tags = list(selected_tags)
+                        for ct in custom_tag_input.split(","):
+                            ct_clean = ct.strip()
+                            if ct_clean and ct_clean not in merged_tags:
+                                merged_tags.append(ct_clean)
+                        final_tag_str = ", ".join(merged_tags)
+
                         sheet = init_gsheet()
                         today = datetime.now().strftime("%Y-%m-%d")
-                        row = [today, name.strip(), title.strip(), company.strip(), mobile.strip(), tel.strip(), email.strip(), tag.strip(), memo.strip()]
+                        row = [today, name.strip(), title.strip(), company.strip(), mobile.strip(), tel.strip(), email.strip(), final_tag_str, memo.strip()]
                         sheet.append_row(row)
                         st.cache_data.clear()
                         del st.session_state["parsed_card"]
@@ -257,14 +299,8 @@ with tab2:
     if df.empty:
         st.info("아직 저장된 명함이 없습니다. '명함 등록' 탭에서 첫 명함을 추가해보세요.")
     else:
-        # 등록된 공종태그 목록 자동 추출 (쉼표 구분 복수 태그도 분리)
-        tag_set = set()
-        for raw_tag in df["공종태그"].dropna().astype(str):
-            for t in raw_tag.split(","):
-                t_clean = t.strip()
-                if t_clean:
-                    tag_set.add(t_clean)
-        tag_options = ["전체 공종"] + sorted(tag_set)
+        registered_tags = get_all_tags(df, include_defaults=False)
+        tag_options = ["전체 공종"] + registered_tags
 
         f_col1, f_col2 = st.columns([2, 1])
         search_q = f_col1.text_input("빠른 키워드 검색", placeholder="이름, 회사, 메모 등...")
