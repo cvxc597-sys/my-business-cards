@@ -1,0 +1,6 @@
+streamlit
+google-genai
+gspread
+oauth2client
+pandas
+Pillow
