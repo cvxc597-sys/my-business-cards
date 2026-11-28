@@ -1,3 +1,8 @@
+import os
+import io
+import json
+import time
+from datetime import datetime
 import streamlit as st
 from google import genai
 from google.genai import types
@@ -5,12 +10,10 @@ import gspread
 from oauth2client.service_account import ServiceAccountCredentials
 import pandas as pd
 from PIL import Image
-import io
-import json
-import time
-from datetime import datetime
 
-st.set_page_config(page_title="스마트 현장 명함집", page_icon="📇", layout="centered")
+# icon.png 파일이 있으면 커스텀 아이콘 사용, 없으면 기본 이모지 사용
+APP_ICON = "icon.png" if os.path.exists("icon.png") else "📇"
+st.set_page_config(page_title="스마트 현장 명함집", page_icon=APP_ICON, layout="centered")
 
 EXPECTED_COLS = ["등록일", "이름", "직책", "회사명", "휴대폰", "회사전화", "이메일", "공종태그", "메모"]
 
@@ -29,7 +32,6 @@ def init_gsheet():
 api_key = st.secrets["GEMINI_API_KEY"].strip()
 client = genai.Client(api_key=api_key)
 
-# 현재 API 키에서 실제 호출 가능한 비-lite 모델 목록 자동 조회 (1시간 캐싱)
 @st.cache_data(ttl=3600)
 def get_usable_models():
     usable = []
@@ -50,7 +52,6 @@ def get_usable_models():
                     usable.append(name)
     except Exception:
         pass
-    # flash 모델을 앞쪽으로 정렬해 속도 우선 확보
     usable.sort(key=lambda x: (0 if "flash" in x else 1, x))
     return usable
 
@@ -85,7 +86,6 @@ def parse_business_card(image: Image.Image):
     if image.mode != "RGB":
         image = image.convert("RGB")
     
-    # 960px 축소 + JPEG 압축 (전송 용량 95% 감소)
     img_resized = image.copy()
     img_resized.thumbnail((960, 960))
     buf = io.BytesIO()
@@ -124,7 +124,13 @@ def load_cards():
     df["_sheet_row"] = range(2, len(df) + 2)
     return df
 
-st.title("📇 나만의 스마트 명함집")
+# 상단 타이틀 (icon.png가 있으면 제목 옆에 아이콘도 함께 표시)
+if os.path.exists("icon.png"):
+    h_col1, h_col2 = st.columns([1, 7])
+    h_col1.image("icon.png", width=52)
+    h_col2.title("나만의 스마트 명함집")
+else:
+    st.title("📇 나만의 스마트 명함집")
 
 tab1, tab2, tab3 = st.tabs(["📸 명함 등록", "🔍 명함 검색 & 조회", "🤖 AI 비서 찾기"])
 
