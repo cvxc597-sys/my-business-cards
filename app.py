@@ -251,21 +251,41 @@ with tab1:
                         st.success(f"**{name}**님의 명함이 저장되었습니다!")
                         st.rerun()
 
-# --- 탭 2: 명함 검색 & 조회 (수정/삭제 포함) ---
+# --- 탭 2: 명함 검색 & 조회 (공종태그 필터 + 전화/문자 + 수정/삭제) ---
 with tab2:
     df = load_cards()
     if df.empty:
         st.info("아직 저장된 명함이 없습니다. '명함 등록' 탭에서 첫 명함을 추가해보세요.")
     else:
-        search_q = st.text_input("빠른 키워드 검색 (이름, 회사, 태그, 메모 등)", placeholder="예: 전기, 김부장, 케이블...")
-        if search_q:
-            search_cols = [c for c in df.columns if c != "_sheet_row"]
-            mask = df[search_cols].astype(str).apply(lambda x: x.str.contains(search_q, case=False, na=False)).any(axis=1)
-            filtered_df = df[mask]
-        else:
-            filtered_df = df
+        # 등록된 공종태그 목록 자동 추출 (쉼표 구분 복수 태그도 분리)
+        tag_set = set()
+        for raw_tag in df["공종태그"].dropna().astype(str):
+            for t in raw_tag.split(","):
+                t_clean = t.strip()
+                if t_clean:
+                    tag_set.add(t_clean)
+        tag_options = ["전체 공종"] + sorted(tag_set)
 
-        st.caption(f"총 {len(filtered_df)}명의 명함")
+        f_col1, f_col2 = st.columns([2, 1])
+        search_q = f_col1.text_input("빠른 키워드 검색", placeholder="이름, 회사, 메모 등...")
+        selected_tag = f_col2.selectbox("🏷️ 공종별 필터", tag_options)
+
+        filtered_df = df.copy()
+        if selected_tag != "전체 공종":
+            filtered_df = filtered_df[
+                filtered_df["공종태그"].astype(str).apply(
+                    lambda x: selected_tag in [t.strip() for t in x.split(",")]
+                )
+            ]
+
+        if search_q:
+            search_cols = [c for c in filtered_df.columns if c != "_sheet_row"]
+            mask = filtered_df[search_cols].astype(str).apply(
+                lambda x: x.str.contains(search_q, case=False, na=False)
+            ).any(axis=1)
+            filtered_df = filtered_df[mask]
+
+        st.caption(f"총 {len(filtered_df)}명의 명함" + (f" (필터: {selected_tag})" if selected_tag != "전체 공종" else ""))
         
         for _, row in filtered_df.iloc[::-1].iterrows():
             sheet_row = int(row["_sheet_row"])
@@ -278,9 +298,10 @@ with tab2:
                 if row.get("회사전화"):
                     c1.caption(f"☎️ 유선: {row.get('회사전화')}")
                 
-                phone_clean = str(row.get("휴대폰", "")).replace("-", "").strip()
+                phone_clean = normalize_phone(row.get("휴대폰", ""))
                 if phone_clean:
                     c2.link_button("📞 전화", f"tel:{phone_clean}", use_container_width=True)
+                    c2.link_button("💬 문자", f"sms:{phone_clean}", use_container_width=True)
                 if row.get("이메일"):
                     c2.caption(f"✉️ {row.get('이메일')}")
 
@@ -322,7 +343,7 @@ with tab2:
 
         export_df = filtered_df.drop(columns=["_sheet_row"])
         csv = export_df.to_csv(index=False).encode("utf-8-sig")
-        st.download_button("📥 전체 명함 엑셀(CSV) 다운로드", data=csv, file_name="내_명함집_백업.csv", mime="text/csv")
+        st.download_button("📥 현재 목록 엑셀(CSV) 다운로드", data=csv, file_name="내_명함집_백업.csv", mime="text/csv")
 
 # --- 탭 3: AI 자연어 비서 ---
 with tab3:
