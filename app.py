@@ -4,7 +4,9 @@ import io
 import json
 import time
 import base64
+import hashlib
 from datetime import datetime
+from zoneinfo import ZoneInfo
 import streamlit as st
 from google import genai
 from google.genai import types
@@ -12,6 +14,8 @@ import gspread
 from oauth2client.service_account import ServiceAccountCredentials
 import pandas as pd
 from PIL import Image
+
+KST = ZoneInfo("Asia/Seoul")
 
 # icon.png(WebP 포함)가 있으면 이미지 객체로 로드, 없으면 기본 이모지 사용
 APP_ICON = "📇"
@@ -22,6 +26,10 @@ if os.path.exists("icon.png"):
         pass
 
 st.set_page_config(page_title="스마트 현장 명함집", page_icon=APP_ICON, layout="centered")
+
+# 리런 직후 완료 알림 표시
+if "flash_msg" in st.session_state:
+    st.toast(st.session_state.pop("flash_msg"), icon="✅")
 
 # 기존 A~K열 순서를 유지하고 L열에 즐겨찾기 추가 (기존 데이터 100% 호환)
 EXPECTED_COLS = [
@@ -42,8 +50,8 @@ def init_gsheet():
     ]
     creds_dict = dict(st.secrets["gcp_service_account"])
     creds = ServiceAccountCredentials.from_json_keyfile_dict(creds_dict, scope)
-    client = gspread.authorize(creds)
-    sheet = client.open("내_명함집_DB").sheet1
+    gclient = gspread.authorize(creds)
+    sheet = gclient.open("내_명함집_DB").sheet1
     return sheet
 
 api_key = st.secrets["GEMINI_API_KEY"].strip()
@@ -126,13 +134,13 @@ def decode_card_thumbnail(b64_str: str):
 def parse_business_card(image: Image.Image):
     if image.mode != "RGB":
         image = image.convert("RGB")
-    
+
     img_resized = image.copy()
     img_resized.thumbnail((960, 960))
     buf = io.BytesIO()
     img_resized.save(buf, format="JPEG", quality=85)
     img_part = types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg")
-        
+
     prompt = """
     이 명함 이미지에서 정보를 추출해 반드시 아래 JSON 형식으로만 응답해.
     정보가 없는 항목은 빈 문자열("")로 둬.
@@ -193,7 +201,7 @@ def is_favorite_val(val) -> bool:
 def toggle_favorite(sheet_row: int, new_state: bool):
     sheet = init_gsheet()
     sheet.update(range_name=f"L{sheet_row}", values=[["Y" if new_state else ""]])
-    st.cache_data.clear()
+    load_cards.clear()
 
 def get_all_tags(df: pd.DataFrame, include_defaults: bool = True) -> list:
     tag_set = set(DEFAULT_TAGS) if include_defaults else set()
@@ -252,7 +260,7 @@ def render_card(row: pd.Series, key_prefix: str):
     with st.container(border=True):
         c1, c2 = st.columns([3, 1])
         c1.markdown(f"### {row.get('이름', '')} `{row.get('직책', '')}`")
-        
+
         meta_parts = [f"**{row.get('회사명', '')}**"]
         if str(row.get("현장명", "")).strip():
             meta_parts.append(f"🏗️ `{row.get('현장명', '').strip()}`")
@@ -264,12 +272,14 @@ def render_card(row: pd.Series, key_prefix: str):
             c1.caption(f"📝 {row.get('메모')}")
         if row.get("회사전화"):
             c1.caption(f"☎️ 유선: {row.get('회사전화')}")
-        
-        # 우측 상단 즐겨찾기 별표 토글 버튼 (누르면 노란 별 ⭐ 로 불이 들어옴)
+
+        # 우측 상단 즐겨찾기 별표 토글 버튼
         star_label = "⭐" if is_fav else "☆"
         star_help = "즐겨찾기 해제" if is_fav else "즐겨찾기에 추가"
         if c2.button(star_label, key=f"{key_prefix}_fav_{sheet_row}", help=star_help, use_container_width=True):
             toggle_favorite(sheet_row, not is_fav)
+            action = "추가" if not is_fav else "해제"
+            st.session_state["flash_msg"] = f"{row.get('이름', '')}님 즐겨찾기 {action}"
             st.rerun()
 
         phone_clean = normalize_phone(row.get("휴대폰", ""))
@@ -290,30 +300,41 @@ def render_card(row: pd.Series, key_prefix: str):
                 ec1, ec2 = st.columns(2)
                 e_name = ec1.text_input("이름 *", value=str(row.get("이름", "")))
                 e_title = ec2.text_input("직책/부서", value=str(row.get("직책", "")))
-                
+
                 ec_comp, ec_site = st.columns(2)
                 e_company = ec_comp.text_input("회사명", value=str(row.get("회사명", "")))
                 e_site = ec_site.text_input("🏗️ 현장명", value=str(row.get("현장명", "")))
-                
+
                 ec3, ec4 = st.columns(2)
                 e_mobile = ec3.text_input("휴대폰", value=str(row.get("휴대폰", "")))
                 e_tel = ec4.text_input("유선전화", value=str(row.get("회사전화", "")))
-                
+
                 e_email = st.text_input("이메일", value=str(row.get("이메일", "")))
                 e_tag = st.text_input("공종/분류 태그", value=str(row.get("공종태그", "")))
                 e_memo = st.text_area("현장 미팅 메모", value=str(row.get("메모", "")))
-                
+
                 update_btn = st.form_submit_button("💾 수정 내용 저장", type="primary", use_container_width=True)
                 if update_btn:
                     if not e_name.strip():
                         st.warning("이름은 비워둘 수 없습니다.")
                     else:
                         sheet = init_gsheet()
-                        updated_bi = [[e_name, e_title, e_company, e_mobile, e_tel, e_email, e_tag, e_memo]]
-                        sheet.update(range_name=f"B{sheet_row}:I{sheet_row}", values=updated_bi)
-                        sheet.update(range_name=f"K{sheet_row}", values=[[e_site.strip()]])
-                        st.cache_data.clear()
-                        st.success(f"**{e_name}**님의 정보가 수정되었습니다.")
+                        sheet.batch_update([
+                            {
+                                "range": f"B{sheet_row}:I{sheet_row}",
+                                "values": [[
+                                    e_name.strip(), e_title.strip(), e_company.strip(),
+                                    e_mobile.strip(), e_tel.strip(), e_email.strip(),
+                                    e_tag.strip(), e_memo.strip()
+                                ]]
+                            },
+                            {
+                                "range": f"K{sheet_row}",
+                                "values": [[e_site.strip()]]
+                            }
+                        ])
+                        load_cards.clear()
+                        st.session_state["flash_msg"] = f"{e_name.strip()}님의 정보가 수정되었습니다."
                         st.rerun()
 
             dc1, dc2 = st.columns([2, 1])
@@ -321,8 +342,8 @@ def render_card(row: pd.Series, key_prefix: str):
             if dc2.button("🗑️ 삭제", key=f"{key_prefix}_del_btn_{sheet_row}", use_container_width=True, disabled=not confirm_del):
                 sheet = init_gsheet()
                 sheet.delete_rows(sheet_row)
-                st.cache_data.clear()
-                st.success("명함이 삭제되었습니다.")
+                load_cards.clear()
+                st.session_state["flash_msg"] = f"{row.get('이름', '')}님의 명함이 삭제되었습니다."
                 st.rerun()
 
 # 상단 타이틀
@@ -375,9 +396,15 @@ with tab1:
             uploaded_file = st.camera_input("명함을 프레임에 맞춰 촬영하세요")
 
         if uploaded_file is not None:
+            file_hash = hashlib.md5(uploaded_file.getvalue()).hexdigest()
+            if st.session_state.get("last_uploaded_hash") != file_hash:
+                st.session_state["last_uploaded_hash"] = file_hash
+                st.session_state.pop("parsed_card", None)
+                st.session_state.pop("card_thumb_b64", None)
+
             img = Image.open(uploaded_file)
             st.image(img, caption="업로드된 명함", use_container_width=True)
-            
+
             if st.button("✨ AI로 명함 정보 추출하기", type="primary", use_container_width=True):
                 with st.spinner("명함 텍스트를 빠르게 읽고 있습니다..."):
                     try:
@@ -386,9 +413,14 @@ with tab1:
                         elapsed = time.time() - t0
                         st.session_state["parsed_card"] = parsed
                         st.session_state["card_thumb_b64"] = encode_card_thumbnail(img)
+                        st.session_state["photo_parse_cnt"] = st.session_state.get("photo_parse_cnt", 0) + 1
                         st.success(f"인식 완료! ({elapsed:.1f}초 소요 / {used_model})")
                     except Exception as e:
                         st.error(str(e))
+        else:
+            st.session_state.pop("last_uploaded_hash", None)
+            st.session_state.pop("parsed_card", None)
+            st.session_state.pop("card_thumb_b64", None)
 
     show_form = is_manual_mode or ("parsed_card" in st.session_state)
 
@@ -419,14 +451,15 @@ with tab1:
         existing_sites = get_all_sites(existing_df)
         ai_site = str(data.get("site", "")).strip()
 
-        parse_cnt = st.session_state.get("manual_parse_cnt", 0)
-        form_key = f"save_manual_card_form_{parse_cnt}" if is_manual_mode else "save_card_form"
+        manual_cnt = st.session_state.get("manual_parse_cnt", 0)
+        photo_cnt = st.session_state.get("photo_parse_cnt", 0)
+        form_key = f"save_manual_card_form_{manual_cnt}" if is_manual_mode else f"save_card_form_{photo_cnt}"
 
-        with st.form(form_key, clear_on_submit=is_manual_mode):
+        with st.form(form_key, clear_on_submit=False):
             col1, col2 = st.columns(2)
             name = col1.text_input("이름 *", value=data.get("name", ""), placeholder="예: 홍길동")
             title = col2.text_input("직책/부서", value=data.get("title", ""), placeholder="예: 공무과장 / 현장소장")
-            
+
             c_col1, c_col2 = st.columns(2)
             company = c_col1.text_input("회사명", value=data.get("company", ""), placeholder="예: (주)한국전기")
             site_name = c_col2.text_input(
@@ -441,11 +474,11 @@ with tab1:
                     "🏗️ 기존 등록 현장명에서 빠른 선택 (선택 시 위 입력칸 대신 적용)",
                     options=["(직접 입력한 현장명 사용)"] + existing_sites
                 )
-            
+
             col3, col4 = st.columns(2)
             mobile = col3.text_input("휴대폰", value=data.get("mobile", ""), placeholder="010-0000-0000")
             tel = col4.text_input("유선전화", value=data.get("tel", ""), placeholder="02-0000-0000")
-            
+
             email = st.text_input("이메일", value=data.get("email", ""), placeholder="example@company.co.kr")
 
             t_col1, t_col2 = st.columns([3, 2])
@@ -470,7 +503,7 @@ with tab1:
             opt_col1, opt_col2 = st.columns(2)
             add_to_fav = opt_col1.checkbox("⭐ 즐겨찾기에 바로 추가")
             allow_duplicate = opt_col2.checkbox("중복 확인 완료 (동명이인/새로 저장 허용)")
-            
+
             btn_label = "💾 구글 시트에 영구 저장" if is_manual_mode else "💾 구글 시트에 영구 저장 (사진 포함)"
             submitted = st.form_submit_button(btn_label, type="primary", use_container_width=True)
             if submitted:
@@ -511,7 +544,7 @@ with tab1:
                                 thumb_b64 = encode_card_thumbnail(Image.open(uploaded_file))
 
                         sheet = init_gsheet()
-                        today = datetime.now().strftime("%Y-%m-%d")
+                        today = datetime.now(KST).strftime("%Y-%m-%d")
                         row = [
                             today,
                             name.strip(),
@@ -527,11 +560,15 @@ with tab1:
                             "Y" if add_to_fav else ""
                         ]
                         sheet.append_row(row)
-                        st.cache_data.clear()
+                        load_cards.clear()
                         st.session_state.pop("parsed_card", None)
                         st.session_state.pop("manual_parsed_card", None)
                         st.session_state.pop("card_thumb_b64", None)
-                        st.success(f"**{name}**님의 연락처가 저장되었습니다!")
+                        if is_manual_mode:
+                            st.session_state["manual_parse_cnt"] = manual_cnt + 1
+                        else:
+                            st.session_state["photo_parse_cnt"] = photo_cnt + 1
+                        st.session_state["flash_msg"] = f"{name.strip()}님의 연락처가 저장되었습니다!"
                         st.rerun()
 
 # --- 탭 2: 즐겨찾기 ---
@@ -592,7 +629,7 @@ with tab3:
             active_filters.append(f"공종: {selected_tag}")
         filter_suffix = f" ({', '.join(active_filters)})" if active_filters else ""
         st.caption(f"총 {len(filtered_df)}명의 명함{filter_suffix}")
-        
+
         for _, row in filtered_df.iloc[::-1].iterrows():
             render_card(row, key_prefix="all_tab")
 
@@ -605,24 +642,32 @@ with tab4:
     st.subheader("자연어로 명함 찾기")
     st.caption("예: 'OO현장 감리단 연락처 알려줘', '스노우멜팅 히팅케이블 견적 받았던 곳 쭉 뽑아줘'")
     ai_query = st.text_input("무엇을 찾아드릴까요?")
-    
+
     if st.button("🔎 AI에게 물어보기", type="primary") and ai_query:
         df = load_cards()
         if df.empty:
             st.warning("저장된 명함 데이터가 없습니다.")
         else:
             with st.spinner("명함첩을 뒤져보는 중..."):
-                clean_df = df.drop(columns=["_sheet_row", "사진데이터"], errors="ignore")
-                cards_json = clean_df.to_json(orient="records", force_ascii=False)
-                prompt = f"""
-                아래는 사용자의 명함 데이터베이스(JSON)입니다.
-                사용자의 질문에 가장 적합한 명함을 찾아 이름, 직책, 회사, 현장명, 연락처, 관련 메모를 깔끔하게 정리해서 답변해줘.
-                
-                [명함 데이터]
-                {cards_json}
-                
-                [사용자 질문]
-                {ai_query}
-                """
-                res, _ = generate_fast(contents=prompt, is_json=False)
-                st.markdown(res.text)
+                try:
+                    clean_df = df.drop(columns=["_sheet_row", "사진데이터"], errors="ignore")
+                    cards_json = clean_df.to_json(orient="records", force_ascii=False)
+                    prompt = f"""
+                    아래는 사용자의 명함 데이터베이스(JSON)입니다.
+                    사용자의 질문에 가장 적합한 명함을 찾아 이름, 직책, 회사, 현장명, 연락처, 관련 메모를 깔끔하게 정리해서 답변해줘.
+
+                    [명함 데이터]
+                    {cards_json}
+
+                    [사용자 질문]
+                    {ai_query}
+                    """
+                    res, used_model = generate_fast(contents=prompt, is_json=False)
+                    st.session_state["ai_search_result"] = (res.text, used_model)
+                except Exception as e:
+                    st.error(f"AI 검색 중 오류가 발생했습니다: {e}")
+
+    if "ai_search_result" in st.session_state:
+        ans_text, ans_model = st.session_state["ai_search_result"]
+        st.caption(f"사용 모델: `{ans_model}`")
+        st.markdown(ans_text)
