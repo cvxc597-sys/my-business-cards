@@ -23,10 +23,11 @@ if os.path.exists("icon.png"):
 
 st.set_page_config(page_title="스마트 현장 명함집", page_icon=APP_ICON, layout="centered")
 
-# 기존 A~J열 순서를 유지하고 K열에 현장명 추가 (기존 데이터 100% 호환)
+# 기존 A~K열 순서를 유지하고 L열에 즐겨찾기 추가 (기존 데이터 100% 호환)
 EXPECTED_COLS = [
     "등록일", "이름", "직책", "회사명", "휴대폰",
-    "회사전화", "이메일", "공종태그", "메모", "사진데이터", "현장명"
+    "회사전화", "이메일", "공종태그", "메모", "사진데이터",
+    "현장명", "즐겨찾기"
 ]
 DEFAULT_TAGS = [
     "전기자재", "감리단", "발주처", "설비", "소방",
@@ -186,6 +187,14 @@ def load_cards():
     df["_sheet_row"] = range(2, len(df) + 2)
     return df
 
+def is_favorite_val(val) -> bool:
+    return str(val or "").strip().upper() in ("Y", "TRUE", "1", "⭐", "O")
+
+def toggle_favorite(sheet_row: int, new_state: bool):
+    sheet = init_gsheet()
+    sheet.update(range_name=f"L{sheet_row}", values=[["Y" if new_state else ""]])
+    st.cache_data.clear()
+
 def get_all_tags(df: pd.DataFrame, include_defaults: bool = True) -> list:
     tag_set = set(DEFAULT_TAGS) if include_defaults else set()
     if not df.empty and "공종태그" in df.columns:
@@ -235,6 +244,87 @@ def find_duplicates(df: pd.DataFrame, name: str, mobile: str):
             })
     return matches
 
+def render_card(row: pd.Series, key_prefix: str):
+    """즐겨찾기 탭과 전체 조회 탭에서 공통으로 사용하는 명함 카드 UI"""
+    sheet_row = int(row["_sheet_row"])
+    is_fav = is_favorite_val(row.get("즐겨찾기", ""))
+
+    with st.container(border=True):
+        c1, c2 = st.columns([3, 1])
+        c1.markdown(f"### {row.get('이름', '')} `{row.get('직책', '')}`")
+        
+        meta_parts = [f"**{row.get('회사명', '')}**"]
+        if str(row.get("현장명", "")).strip():
+            meta_parts.append(f"🏗️ `{row.get('현장명', '').strip()}`")
+        if str(row.get("공종태그", "")).strip():
+            meta_parts.append(f"🏷️ `{row.get('공종태그', '').strip()}`")
+        c1.markdown(" | ".join(meta_parts))
+
+        if row.get("메모"):
+            c1.caption(f"📝 {row.get('메모')}")
+        if row.get("회사전화"):
+            c1.caption(f"☎️ 유선: {row.get('회사전화')}")
+        
+        # 우측 상단 즐겨찾기 별표 토글 버튼 (누르면 노란 별 ⭐ 로 불이 들어옴)
+        star_label = "⭐" if is_fav else "☆"
+        star_help = "즐겨찾기 해제" if is_fav else "즐겨찾기에 추가"
+        if c2.button(star_label, key=f"{key_prefix}_fav_{sheet_row}", help=star_help, use_container_width=True):
+            toggle_favorite(sheet_row, not is_fav)
+            st.rerun()
+
+        phone_clean = normalize_phone(row.get("휴대폰", ""))
+        if phone_clean:
+            c2.link_button("📞 전화", f"tel:{phone_clean}", use_container_width=True)
+            c2.link_button("💬 문자", f"sms:{phone_clean}", use_container_width=True)
+        if row.get("이메일"):
+            c2.caption(f"✉️ {row.get('이메일')}")
+
+        # J열에 저장된 명함 원본 사진 보기
+        card_img = decode_card_thumbnail(row.get("사진데이터", ""))
+        if card_img is not None:
+            with st.expander("🖼️ 명함 원본 보기"):
+                st.image(card_img, use_container_width=True)
+
+        with st.expander("✏️ 수정 / 🗑️ 삭제"):
+            with st.form(key=f"{key_prefix}_edit_form_{sheet_row}"):
+                ec1, ec2 = st.columns(2)
+                e_name = ec1.text_input("이름 *", value=str(row.get("이름", "")))
+                e_title = ec2.text_input("직책/부서", value=str(row.get("직책", "")))
+                
+                ec_comp, ec_site = st.columns(2)
+                e_company = ec_comp.text_input("회사명", value=str(row.get("회사명", "")))
+                e_site = ec_site.text_input("🏗️ 현장명", value=str(row.get("현장명", "")))
+                
+                ec3, ec4 = st.columns(2)
+                e_mobile = ec3.text_input("휴대폰", value=str(row.get("휴대폰", "")))
+                e_tel = ec4.text_input("유선전화", value=str(row.get("회사전화", "")))
+                
+                e_email = st.text_input("이메일", value=str(row.get("이메일", "")))
+                e_tag = st.text_input("공종/분류 태그", value=str(row.get("공종태그", "")))
+                e_memo = st.text_area("현장 미팅 메모", value=str(row.get("메모", "")))
+                
+                update_btn = st.form_submit_button("💾 수정 내용 저장", type="primary", use_container_width=True)
+                if update_btn:
+                    if not e_name.strip():
+                        st.warning("이름은 비워둘 수 없습니다.")
+                    else:
+                        sheet = init_gsheet()
+                        updated_bi = [[e_name, e_title, e_company, e_mobile, e_tel, e_email, e_tag, e_memo]]
+                        sheet.update(range_name=f"B{sheet_row}:I{sheet_row}", values=updated_bi)
+                        sheet.update(range_name=f"K{sheet_row}", values=[[e_site.strip()]])
+                        st.cache_data.clear()
+                        st.success(f"**{e_name}**님의 정보가 수정되었습니다.")
+                        st.rerun()
+
+            dc1, dc2 = st.columns([2, 1])
+            confirm_del = dc1.checkbox("이 명함을 영구 삭제합니다", key=f"{key_prefix}_confirm_del_{sheet_row}")
+            if dc2.button("🗑️ 삭제", key=f"{key_prefix}_del_btn_{sheet_row}", use_container_width=True, disabled=not confirm_del):
+                sheet = init_gsheet()
+                sheet.delete_rows(sheet_row)
+                st.cache_data.clear()
+                st.success("명함이 삭제되었습니다.")
+                st.rerun()
+
 # 상단 타이틀
 if isinstance(APP_ICON, Image.Image):
     h_col1, h_col2 = st.columns([1, 7])
@@ -243,7 +333,7 @@ if isinstance(APP_ICON, Image.Image):
 else:
     st.title("📇 나만의 스마트 명함집")
 
-tab1, tab2, tab3 = st.tabs(["📸 명함 등록", "🔍 명함 검색 & 조회", "🤖 AI 비서 찾기"])
+tab1, tab2, tab3, tab4 = st.tabs(["📸 명함 등록", "⭐ 즐겨찾기", "🔍 명함 검색 & 조회", "🤖 AI 비서 찾기"])
 
 # --- 탭 1: 명함 등록 ---
 with tab1:
@@ -345,7 +435,6 @@ with tab1:
                 placeholder="예: OO지구 전기공사"
             )
 
-            # 기존에 등록된 현장명이 있으면 빠른 선택 제공
             selected_existing_site = "(직접 입력한 현장명 사용)"
             if existing_sites:
                 selected_existing_site = st.selectbox(
@@ -377,7 +466,10 @@ with tab1:
                 value=data.get("memo", ""),
                 placeholder="예: F-CV 케이블 및 ELP관 단가 문의"
             )
-            allow_duplicate = st.checkbox("중복 확인 완료 (동명이인이거나 새로 추가 저장 허용)")
+
+            opt_col1, opt_col2 = st.columns(2)
+            add_to_fav = opt_col1.checkbox("⭐ 즐겨찾기에 바로 추가")
+            allow_duplicate = opt_col2.checkbox("중복 확인 완료 (동명이인/새로 저장 허용)")
             
             btn_label = "💾 구글 시트에 영구 저장" if is_manual_mode else "💾 구글 시트에 영구 저장 (사진 포함)"
             submitted = st.form_submit_button(btn_label, type="primary", use_container_width=True)
@@ -431,7 +523,8 @@ with tab1:
                             final_tag_str,
                             memo.strip(),
                             thumb_b64,
-                            final_site
+                            final_site,
+                            "Y" if add_to_fav else ""
                         ]
                         sheet.append_row(row)
                         st.cache_data.clear()
@@ -441,8 +534,22 @@ with tab1:
                         st.success(f"**{name}**님의 연락처가 저장되었습니다!")
                         st.rerun()
 
-# --- 탭 2: 명함 검색 & 조회 (공종/현장 필터 + 전화/문자 + 원본 사진 보기 + 수정/삭제) ---
+# --- 탭 2: 즐겨찾기 ---
 with tab2:
+    df = load_cards()
+    if df.empty:
+        st.info("아직 저장된 명함이 없습니다.")
+    else:
+        fav_df = df[df["즐겨찾기"].apply(is_favorite_val)]
+        if fav_df.empty:
+            st.info("⭐ 즐겨찾기한 명함이 없습니다. '🔍 명함 검색 & 조회' 탭에서 명함 우측 상단의 ☆ 버튼을 눌러 추가해 보세요.")
+        else:
+            st.caption(f"⭐ 즐겨찾기 등록 인원: 총 {len(fav_df)}명")
+            for _, row in fav_df.iloc[::-1].iterrows():
+                render_card(row, key_prefix="fav_tab")
+
+# --- 탭 3: 명함 검색 & 조회 ---
+with tab3:
     df = load_cards()
     if df.empty:
         st.info("아직 저장된 명함이 없습니다. '명함 등록' 탭에서 첫 명함을 추가해보세요.")
@@ -472,7 +579,7 @@ with tab2:
             ]
 
         if search_q:
-            search_cols = [c for c in filtered_df.columns if c not in ("_sheet_row", "사진데이터")]
+            search_cols = [c for c in filtered_df.columns if c not in ("_sheet_row", "사진데이터", "즐겨찾기")]
             mask = filtered_df[search_cols].astype(str).apply(
                 lambda x: x.str.contains(search_q, case=False, na=False)
             ).any(axis=1)
@@ -487,82 +594,14 @@ with tab2:
         st.caption(f"총 {len(filtered_df)}명의 명함{filter_suffix}")
         
         for _, row in filtered_df.iloc[::-1].iterrows():
-            sheet_row = int(row["_sheet_row"])
-            with st.container(border=True):
-                c1, c2 = st.columns([3, 1])
-                c1.markdown(f"### {row.get('이름', '')} `{row.get('직책', '')}`")
-                
-                meta_parts = [f"**{row.get('회사명', '')}**"]
-                if str(row.get("현장명", "")).strip():
-                    meta_parts.append(f"🏗️ `{row.get('현장명', '').strip()}`")
-                if str(row.get("공종태그", "")).strip():
-                    meta_parts.append(f"🏷️ `{row.get('공종태그', '').strip()}`")
-                c1.markdown(" | ".join(meta_parts))
-
-                if row.get("메모"):
-                    c1.caption(f"📝 {row.get('메모')}")
-                if row.get("회사전화"):
-                    c1.caption(f"☎️ 유선: {row.get('회사전화')}")
-                
-                phone_clean = normalize_phone(row.get("휴대폰", ""))
-                if phone_clean:
-                    c2.link_button("📞 전화", f"tel:{phone_clean}", use_container_width=True)
-                    c2.link_button("💬 문자", f"sms:{phone_clean}", use_container_width=True)
-                if row.get("이메일"):
-                    c2.caption(f"✉️ {row.get('이메일')}")
-
-                # J열에 저장된 명함 원본 사진 보기
-                card_img = decode_card_thumbnail(row.get("사진데이터", ""))
-                if card_img is not None:
-                    with st.expander("🖼️ 명함 원본 보기"):
-                        st.image(card_img, use_container_width=True)
-
-                with st.expander("✏️ 수정 / 🗑️ 삭제"):
-                    with st.form(key=f"edit_form_{sheet_row}"):
-                        ec1, ec2 = st.columns(2)
-                        e_name = ec1.text_input("이름 *", value=str(row.get("이름", "")))
-                        e_title = ec2.text_input("직책/부서", value=str(row.get("직책", "")))
-                        
-                        ec_comp, ec_site = st.columns(2)
-                        e_company = ec_comp.text_input("회사명", value=str(row.get("회사명", "")))
-                        e_site = ec_site.text_input("🏗️ 현장명", value=str(row.get("현장명", "")))
-                        
-                        ec3, ec4 = st.columns(2)
-                        e_mobile = ec3.text_input("휴대폰", value=str(row.get("휴대폰", "")))
-                        e_tel = ec4.text_input("유선전화", value=str(row.get("회사전화", "")))
-                        
-                        e_email = st.text_input("이메일", value=str(row.get("이메일", "")))
-                        e_tag = st.text_input("공종/분류 태그", value=str(row.get("공종태그", "")))
-                        e_memo = st.text_area("현장 미팅 메모", value=str(row.get("메모", "")))
-                        
-                        update_btn = st.form_submit_button("💾 수정 내용 저장", type="primary", use_container_width=True)
-                        if update_btn:
-                            if not e_name.strip():
-                                st.warning("이름은 비워둘 수 없습니다.")
-                            else:
-                                sheet = init_gsheet()
-                                updated_bi = [[e_name, e_title, e_company, e_mobile, e_tel, e_email, e_tag, e_memo]]
-                                sheet.update(range_name=f"B{sheet_row}:I{sheet_row}", values=updated_bi)
-                                sheet.update(range_name=f"K{sheet_row}", values=[[e_site.strip()]])
-                                st.cache_data.clear()
-                                st.success(f"**{e_name}**님의 정보가 수정되었습니다.")
-                                st.rerun()
-
-                    dc1, dc2 = st.columns([2, 1])
-                    confirm_del = dc1.checkbox("이 명함을 영구 삭제합니다", key=f"confirm_del_{sheet_row}")
-                    if dc2.button("🗑️ 삭제", key=f"del_btn_{sheet_row}", use_container_width=True, disabled=not confirm_del):
-                        sheet = init_gsheet()
-                        sheet.delete_rows(sheet_row)
-                        st.cache_data.clear()
-                        st.success("명함이 삭제되었습니다.")
-                        st.rerun()
+            render_card(row, key_prefix="all_tab")
 
         export_df = filtered_df.drop(columns=["_sheet_row", "사진데이터"], errors="ignore")
         csv = export_df.to_csv(index=False).encode("utf-8-sig")
         st.download_button("📥 현재 목록 엑셀(CSV) 다운로드", data=csv, file_name="내_명함집_백업.csv", mime="text/csv")
 
-# --- 탭 3: AI 자연어 비서 ---
-with tab3:
+# --- 탭 4: AI 자연어 비서 ---
+with tab4:
     st.subheader("자연어로 명함 찾기")
     st.caption("예: 'OO현장 감리단 연락처 알려줘', '스노우멜팅 히팅케이블 견적 받았던 곳 쭉 뽑아줘'")
     ai_query = st.text_input("무엇을 찾아드릴까요?")
